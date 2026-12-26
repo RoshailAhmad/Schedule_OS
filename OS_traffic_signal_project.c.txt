@@ -28,6 +28,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
+#include <stdarg.h>
+#include <math.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 
@@ -83,8 +85,11 @@
 #define BACKOFF_INIT_MS   80
 #define BACKOFF_MAX_MS   800
 
-/* [B] Emergency: ms to wait for intersection to physically clear */
-#define EMERG_CLEAR_TIMEOUT_MS   2000
+/* All durations in this file are simulation milliseconds. They are stretched
+ * by g_slowdown so the crossing can be followed on screen (--speed). */
+#define DEFAULT_SPEED     0.2    /* with the window: 5x slower */
+#define EMERG_CROSS_MS    160    /* crossing time of an emergency vehicle */
+#define HIGH_PRIO_RETRY_MS 50    /* fixed retry delay at HIGH priority */
 
 /* [H] Congestion-aware parking: skip if denied backlog exceeds this */
 #define CONGESTION_DENY_THRESH   3
@@ -95,7 +100,7 @@
 #define MSG_CROSS_REQ    'R'   /* vehicle requests to cross        */
 #define MSG_CROSS_GRANT  'G'   /* controller grants crossing       */
 #define MSG_CROSS_DENY   'N'   /* controller denies crossing       */
-#define MSG_CROSS_DONE   'D'   /* vehicle finished crossing        */
+#define MSG_CROSS_DONE   'D'   /* vehicle finished; followed by its direction */
 
 /* Emergency signalling */
 #define MSG_EMERG_ALERT  'E'   /* parent: emergency vehicle present */
@@ -108,7 +113,8 @@
 #define MSG_SHUTDOWN     'X'   /* parent tells controller to exit  */
 
 /* Priority encoding (sent as second byte after MSG_CROSS_REQ) */
-#define PBYTE_HIGH  'H'
+#define PBYTE_EMERG 'A'   /* real emergency vehicle              */
+#define PBYTE_HIGH  'H'   /* ordinary vehicle promoted by aging  */
 #define PBYTE_MED   'M'
 #define PBYTE_LOW   'L'
 
@@ -151,6 +157,7 @@ typedef struct {
     long wait_ms;           /* total milliseconds waiting for crossing */
     int  denials;           /* times denied by controller              */
     int  aged;              /* 1 if priority was promoted by aging     */
+    int  gave_up;           /* crossings abandoned after MAX retries   */
     long emerg_latency_ms;  /* ms from ALERT sent to ACK received      */
 } VehicleMetrics;
 
@@ -177,8 +184,8 @@ typedef struct {
 typedef struct {
     int req_wr, req_rd;          /* request pipe  (parent writes, ctrl reads) */
     int gnt_rd, gnt_wr;          /* grant pipe    (ctrl writes, parent reads) */
-    pthread_mutex_t req_mutex;   /* serialises concurrent pipe writes         */
-    atomic_int      emergency;   /* non-zero while emergency is active        */
+    pthread_mutex_t req_mutex;   /* held for a whole request + reply exchange */
+    atomic_int      emergency;   /* number of emergencies currently active    */
     IsectMetrics    metrics;
 } Intersection;
 
@@ -191,12 +198,17 @@ typedef struct {
     char            name[8];
 } ParkingLot;
 
-/* GUI state — written by vehicle threads, read by gui_thread */
+/* What each vehicle is doing — written by vehicle threads, read by the GUI */
+typedef enum { VP_NONE = 0, VP_PARK, VP_WAIT, VP_CROSS, VP_GONE } VehPhase;
+
 typedef struct {
-    int at_isect[NUM_VEHICLES];  /* -1 = not at intersection, 0=F10, 1=F11 */
-    int crossing[NUM_VEHICLES];  /* 1 = currently inside intersection       */
-    int parked[NUM_VEHICLES];    /* 1 = currently parked                    */
-} GUIState;
+    VehPhase phase;
+    int      seq;       /* incremented on every phase change              */
+    int      isect;     /* intersection the phase refers to               */
+    int      dur_ms;    /* VP_CROSS: real duration of the crossing        */
+    int      crossed;   /* 1 if the most recent crossing request succeeded */
+    Priority prio;      /* effective priority (changes with aging)        */
+} VehState;
 
 /*  SECTION 6 — GLOBAL STATE*/
 
@@ -215,7 +227,9 @@ static pid_t g_ctrl_pid[NUM_ISECT];
 
 static pthread_mutex_t g_print_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static GUIState        g_gui;
+static VehState        g_gui[NUM_VEHICLES];
+static double          g_slowdown = 1.0 / DEFAULT_SPEED;
+static int             g_use_gui  = 1;
 static pthread_mutex_t g_gui_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* SECTION 7 — UTILITY MACROS & HELPERS */
@@ -274,8 +288,9 @@ static Priority vehicle_priority(VehicleType t)
 }
 
 /* Encode priority as single byte for pipe protocol */
-static char prio_byte(Priority p)
+static char prio_byte(const Vehicle *v, Priority p)
 {
+    if (v->priority == PRIO_HIGH) return PBYTE_EMERG;
     return (p == PRIO_HIGH) ? PBYTE_HIGH : (p == PRIO_MEDIUM) ? PBYTE_MED : PBYTE_LOW;
 }
 
@@ -285,11 +300,25 @@ static int vehicle_parks(VehicleType t)
     return (t == CAR || t == BIKE || t == TRACTOR || t == BUS);
 }
 
-/* Sleep for ms milliseconds */
-static void msleep(int ms)
+/* Sleep for real milliseconds */
+static void real_sleep(int ms)
 {
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
+}
+
+/* Convert simulation milliseconds to real milliseconds */
+static int scaled(int ms) { return (int)(ms * g_slowdown + 0.5); }
+
+/* Sleep for simulation milliseconds; returns early on shutdown */
+static void msleep(int ms)
+{
+    int left = scaled(ms);
+    while (left > 0 && g_running) {
+        int step = left > 50 ? 50 : left;
+        real_sleep(step);
+        left -= step;
+    }
 }
 
 /* Return current time as monotonic milliseconds */
@@ -298,6 +327,55 @@ static long now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Real elapsed milliseconds -> simulation milliseconds */
+static long sim_ms(long real) { return (long)(real / g_slowdown + 0.5); }
+
+/* Publish a vehicle's new phase to the GUI */
+static void gui_phase(const Vehicle *v, VehPhase ph, int isect, int dur_ms)
+{
+    VehState *s = &g_gui[v->id - 1];
+    pthread_mutex_lock(&g_gui_lock);
+    s->phase  = ph;
+    s->isect  = isect;
+    s->dur_ms = dur_ms;
+    s->seq++;
+    pthread_mutex_unlock(&g_gui_lock);
+}
+
+static void gui_crossed(const Vehicle *v, int ok)
+{
+    pthread_mutex_lock(&g_gui_lock);
+    g_gui[v->id - 1].crossed = ok;
+    pthread_mutex_unlock(&g_gui_lock);
+}
+
+static void gui_prio(const Vehicle *v, Priority p)
+{
+    pthread_mutex_lock(&g_gui_lock);
+    g_gui[v->id - 1].prio = p;
+    pthread_mutex_unlock(&g_gui_lock);
+}
+
+/* Short event feed shown in the window */
+#define EV_MAX 6
+typedef enum { EV_INFO = 0, EV_OK, EV_WARN, EV_EMERG, EV_PARK } EventKind;
+typedef struct { EventKind kind; char text[64]; } Event;
+static Event g_events[EV_MAX];     /* [0] is the newest; guarded by g_gui_lock */
+static int   g_event_count;
+
+static void gui_event(EventKind kind, const char *fmt, ...)
+{
+    pthread_mutex_lock(&g_gui_lock);
+    memmove(&g_events[1], &g_events[0], sizeof(Event) * (EV_MAX - 1));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_events[0].text, sizeof(g_events[0].text), fmt, ap);
+    va_end(ap);
+    g_events[0].kind = kind;
+    if (g_event_count < EV_MAX) g_event_count++;
+    pthread_mutex_unlock(&g_gui_lock);
 }
 
 /*  SECTION 8 — SIGNAL HANDLERS */
@@ -315,7 +393,7 @@ static void parent_sigint(int sig)
     }
 
     const char *msg = "\n[SIM] SIGINT — shutting down gracefully...\n";
-    write(STDOUT_FILENO, msg, strlen(msg));
+    if (write(STDOUT_FILENO, msg, strlen(msg)) < 0) {}
 }
 
 /* Child SIGTERM: exit cleanly to prevent zombies */
@@ -326,6 +404,26 @@ static void child_sigterm(int sig)
 }
 
 /* SECTION 9 — CONTROLLER PROCESS  (one per intersection)*/
+
+/*
+ * Wait for the peer's ACK. If the peer declares or clears an emergency of its
+ * own at the same moment, handle that message instead of mistaking it for
+ * the ACK (otherwise its emergency would be lost).
+ */
+static void wait_peer_ack(int peer_rd, int peer_wr, int *peer_emerg)
+{
+    char m;
+    while (1) {
+        fd_set pf; FD_ZERO(&pf); FD_SET(peer_rd, &pf);
+        struct timeval tv = { 2, 0 };
+        if (select(peer_rd + 1, &pf, NULL, NULL, &tv) <= 0) return;
+        if (!pipe_rd(peer_rd, &m) || m == MSG_ACK)          return;
+        if (m == MSG_EMERG_NOTIFY) (*peer_emerg)++;
+        if (m == MSG_EMERG_PCLR && *peer_emerg > 0) (*peer_emerg)--;
+        pipe_wr(peer_wr, MSG_ACK);
+    }
+}
+
 static void controller_process(int idx, int req_rd, int gnt_wr, int peer_wr, int peer_rd)
 {
     /* Install SIGTERM handler so child exits cleanly */
@@ -334,14 +432,14 @@ static void controller_process(int idx, int req_rd, int gnt_wr, int peer_wr, int
     sa.sa_handler = child_sigterm;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
+    signal(SIGINT, SIG_IGN);   /* Ctrl+C: the parent coordinates shutdown */
 
     /* ── Local controller state ── */
-    int local_emerg    = 0;  /* emergency declared at this intersection  */
-    int peer_emerg     = 0;  /* peer intersection has active emergency   */
-    int emergency_mode = 0;  /* waiting for intersection to clear        */
-    int active_dir     = -1; /* direction currently holding the crossing */
-    int active_count   = 0;  /* vehicles physically inside intersection  */
-    int dir_count[3]   = { 0, 0, 0 };  /* [C] consecutive count per dir */
+    int local_emerg  = 0;    /* active emergencies declared here          */
+    int peer_emerg   = 0;    /* active emergencies at the peer            */
+    int active_count = 0;    /* vehicles physically inside                */
+    int inside[3]    = { 0, 0, 0 };  /* vehicles inside, per direction    */
+    int dir_count[3] = { 0, 0, 0 };  /* [C] grants per dir since last clear */
 
     printf(C_DIM "[CTRL-" COL_HDR C_BOLD "%s" C_RESET C_DIM "] PID=%-5d — ready.\n" C_RESET,
            iname(idx), getpid());
@@ -369,16 +467,17 @@ static void controller_process(int idx, int req_rd, int gnt_wr, int peer_wr, int
             if (!pipe_rd(peer_rd, &m)) break;
 
             if (m == MSG_EMERG_NOTIFY) {
-                peer_emerg = 1;
+                peer_emerg++;
                 printf(COL_EMERG "  [%s] Partner intersection declared an emergency"
                        " — holding all non-priority vehicles.\n" C_RESET, iname(idx));
                 fflush(stdout);
                 pipe_wr(peer_wr, MSG_ACK);
 
             } else if (m == MSG_EMERG_PCLR) {
-                peer_emerg = 0;
+                if (peer_emerg > 0) peer_emerg--;
                 printf(C_BGREEN "  [%s] Partner intersection emergency is over"
-                       " — resuming normal flow.\n" C_RESET, iname(idx));
+                       "%s\n" C_RESET, iname(idx),
+                       local_emerg || peer_emerg ? "." : " — resuming normal flow.");
                 fflush(stdout);
                 pipe_wr(peer_wr, MSG_ACK);
             }
@@ -394,62 +493,44 @@ static void controller_process(int idx, int req_rd, int gnt_wr, int peer_wr, int
 
             /* Emergency ALERT */
             if (m == MSG_EMERG_ALERT) {
-                local_emerg    = 1;
-                emergency_mode = 1;
+                local_emerg++;
                 printf(COL_EMERG C_BOLD
-                       "\n┌──────────────────────────────────────────────┐\n"
-                       "  │      EMERGENCY at %-3s — all non-emergency   │\n"
-                       "  │      traffic is now STOPPED.                 │\n"
-                       "  │      Waiting for %d vehicle(s) to clear.%s   │\n"
-                       "  └──────────────────────────────────────────────┘\n"
-                       C_RESET,
-                       iname(idx), active_count,
-                       active_count < 10 ? " " : "");
+                       "\n  ▌ EMERGENCY at %s — normal traffic is stopped,"
+                       " waiting for %d vehicle(s) to clear.\n" C_RESET,
+                       iname(idx), active_count);
                 fflush(stdout);
 
                 /* Notify peer, then ACK parent */
                 pipe_wr(peer_wr, MSG_EMERG_NOTIFY);
-                char ack;
-                fd_set pf; FD_ZERO(&pf); FD_SET(peer_rd, &pf);
-                struct timeval ptv = { 2, 0 };
-                if (select(peer_rd + 1, &pf, NULL, NULL, &ptv) > 0)
-                    pipe_rd(peer_rd, &ack);
+                wait_peer_ack(peer_rd, peer_wr, &peer_emerg);
                 pipe_wr(gnt_wr, MSG_ACK);
                 continue;
             }
 
             /* Emergency CLEAR */
             if (m == MSG_EMERG_CLEAR) {
-                local_emerg    = 0;
-                emergency_mode = 0;
+                if (local_emerg > 0) local_emerg--;
                 printf(C_BGREEN C_BOLD
-                       "\n┌──────────────────────────────────────────────┐\n"
-                       "  │      Emergency at %-3s is OVER.              │\n"
-                       "  │      Normal traffic flow has resumed.        │\n"
-                       "  └──────────────────────────────────────────────┘\n"
-                       C_RESET,
-                       iname(idx));
+                       "\n  ▌ Emergency vehicle at %s has passed — %s\n" C_RESET,
+                       iname(idx), local_emerg || peer_emerg
+                           ? "another emergency is still active."
+                           : "normal traffic resumes.");
                 fflush(stdout);
-
-                /* Reset direction quotas so traffic flows freely */
-                dir_count[0] = dir_count[1] = dir_count[2] = 0;
 
                 /* Notify peer, then ACK parent */
                 pipe_wr(peer_wr, MSG_EMERG_PCLR);
-                char ack;
-                fd_set pf; FD_ZERO(&pf); FD_SET(peer_rd, &pf);
-                struct timeval ptv = { 2, 0 };
-                if (select(peer_rd + 1, &pf, NULL, NULL, &ptv) > 0)
-                    pipe_rd(peer_rd, &ack);
+                wait_peer_ack(peer_rd, peer_wr, &peer_emerg);
                 pipe_wr(gnt_wr, MSG_ACK);
                 continue;
             }
 
             /* Vehicle finished crossing */
             if (m == MSG_CROSS_DONE) {
-                if (active_count > 0) active_count--;
+                char db;
+                if (!pipe_rd(req_rd, &db)) break;
+                int d = (int)(db - '0');
+                if (inside[d] > 0) { inside[d]--; active_count--; }
                 if (active_count == 0) {
-                    active_dir = -1;
                     dir_count[0] = dir_count[1] = dir_count[2] = 0;
                     printf(C_DIM "  [%s] Intersection is now clear.\n" C_RESET, iname(idx));
                 }
@@ -465,66 +546,54 @@ static void controller_process(int idx, int req_rd, int gnt_wr, int peer_wr, int
                 int req_dir = (int)(db - '0');
                 int granted = 0;
 
-                if (pb == PBYTE_HIGH) {
+                /* Compare with EVERY direction currently inside, not only
+                 * the one that entered first. */
+                int blocker = -1;
+                for (int d = 0; d < 3; d++)
+                    if (inside[d] > 0 && CONFLICT[d][req_dir]) blocker = d;
+
+                if (pb == PBYTE_EMERG) {
                     if (active_count > 0) {
-                        granted = 0;
-                        printf(COL_DENY "  [%s] Vehicle crossing — high-priority vehicle %d must wait"
+                        printf(COL_DENY "  [%s] Emergency vehicle must wait"
                                "  (%d still inside, dir=%s)\n" C_RESET,
-                               iname(idx), (int)(db-'0'+1), active_count,
-                               dir_str((Direction)req_dir));
+                               iname(idx), active_count, dir_str((Direction)req_dir));
                     } else {
-                        active_dir         = req_dir;
-                        active_count       = 1;
-                        dir_count[req_dir] = 1;
-                        emergency_mode     = 0;
-                        granted            = 1;
+                        granted = 1;
                         printf(COL_GRANT C_BOLD "\n  [%s] GRANTED  (emergency vehicle, intersection clear)"
                                "  direction: %s\n" C_RESET,
                                iname(idx), dir_str((Direction)req_dir));
                     }
 
-                } else if (local_emerg || peer_emerg || emergency_mode) {
+                } else if (local_emerg || peer_emerg) {
                     /* Non-emergency blocked while any emergency is active */
-                    granted = 0;
                     printf(COL_DENY "  [%s] Blocked — emergency in progress"
                            "  (prio=%c  dir=%s)\n" C_RESET,
                            iname(idx), pb, dir_str((Direction)req_dir));
 
-                } else if (active_dir == -1) {
-                    /* Intersection empty — first vehicle in */
-                    active_dir         = req_dir;
-                    active_count       = 1;
-                    dir_count[req_dir] = 1;
-                    granted            = 1;
-                    printf(COL_GRANT C_BOLD "\n  [%s] GRANTED  (intersection was empty)"
-                           "  prio=%c  direction: %s\n" C_RESET,
-                           iname(idx), pb, dir_str((Direction)req_dir));
-
-                } else if (!CONFLICT[active_dir][req_dir]) {
-                    /* [C] Non-conflicting direction — check fairness quota */
-                    if (dir_count[req_dir] >= DIR_QUOTA_MAX) {
-                        granted = 0;
-                        printf(COL_DENY "  [%s] Denied — direction quota reached (%d/%d)"
-                               "  prio=%c  dir=%s\n" C_RESET,
-                               iname(idx), dir_count[req_dir], DIR_QUOTA_MAX,
-                               pb, dir_str((Direction)req_dir));
-                    } else {
-                        active_count++;
-                        dir_count[req_dir]++;
-                        granted = 1;
-                        printf(COL_GRANT C_BOLD "\n  [%s] GRANTED  (compatible direction, %d vehicle(s) inside)"
-                               "  prio=%c  dir=%s\n" C_RESET,
-                               iname(idx), active_count,
-                               pb, dir_str((Direction)req_dir));
-                    }
-
-                } else {
-                    /* Conflicting direction */
-                    granted = 0;
+                } else if (blocker >= 0) {
                     printf(COL_DENY "  [%s] Denied — would conflict with traffic heading %s"
                            "  (prio=%c  dir=%s)\n" C_RESET,
-                           iname(idx), dir_str((Direction)active_dir),
+                           iname(idx), dir_str((Direction)blocker),
                            pb, dir_str((Direction)req_dir));
+
+                } else if (dir_count[req_dir] >= DIR_QUOTA_MAX) {
+                    /* [C] Fairness quota */
+                    printf(COL_DENY "  [%s] Denied — direction quota reached (%d/%d)"
+                           "  prio=%c  dir=%s\n" C_RESET,
+                           iname(idx), dir_count[req_dir], DIR_QUOTA_MAX,
+                           pb, dir_str((Direction)req_dir));
+
+                } else {
+                    granted = 1;
+                    printf(COL_GRANT C_BOLD "\n  [%s] GRANTED  (%d vehicle(s) already inside)"
+                           "  prio=%c  direction: %s\n" C_RESET,
+                           iname(idx), active_count, pb, dir_str((Direction)req_dir));
+                }
+
+                if (granted) {
+                    active_count++;
+                    inside[req_dir]++;
+                    dir_count[req_dir]++;
                 }
 
                 fflush(stdout);
@@ -547,14 +616,13 @@ static void send_emergency_alert(int isect_idx, VehicleMetrics *m)
 
     pthread_mutex_lock(&is->req_mutex);
     pipe_wr(is->req_wr, MSG_EMERG_ALERT);
-    pthread_mutex_unlock(&is->req_mutex);
-
     char ack;
     pipe_rd(is->gnt_rd, &ack);
+    pthread_mutex_unlock(&is->req_mutex);
 
     m->emerg_latency_ms = now_ms() - t0;
-    atomic_store(&g_isect[isect_idx].emergency,     1);
-    atomic_store(&g_isect[1 - isect_idx].emergency, 1);
+    atomic_fetch_add(&g_isect[isect_idx].emergency,     1);
+    atomic_fetch_add(&g_isect[1 - isect_idx].emergency, 1);
     atomic_fetch_add(&is->metrics.emerg_events,     1);
 
     LOG(COL_EMERG "  Both intersections notified — emergency corridor active at %s"
@@ -568,15 +636,14 @@ static void send_emergency_clear(int isect_idx)
 
     pthread_mutex_lock(&is->req_mutex);
     pipe_wr(is->req_wr, MSG_EMERG_CLEAR);
-    pthread_mutex_unlock(&is->req_mutex);
-
     char ack;
     pipe_rd(is->gnt_rd, &ack);
+    pthread_mutex_unlock(&is->req_mutex);
 
-    atomic_store(&g_isect[isect_idx].emergency,     0);
-    atomic_store(&g_isect[1 - isect_idx].emergency, 0);
+    atomic_fetch_sub(&g_isect[isect_idx].emergency,     1);
+    atomic_fetch_sub(&g_isect[1 - isect_idx].emergency, 1);
 
-    LOG(C_BGREEN "  Both intersections notified — emergency is over, traffic flowing normally." C_RESET);
+    LOG(C_BGREEN "  Both intersections notified that this emergency has passed." C_RESET);
 }
 
 /*  SECTION 11 — CROSSING MODULE*/
@@ -596,9 +663,8 @@ static int request_crossing(int isect_idx, Vehicle *v)
      * between retries, during which the intersection could be seized
      * by lower-priority traffic.
      */
-    const int HIGH_PRIO_RETRY_MS = 50;
-
-    while (g_running && retries < MAX_CROSS_RETRIES) {
+    /* Emergency vehicles never give up */
+    while (g_running && (v->priority == PRIO_HIGH || retries < MAX_CROSS_RETRIES)) {
 
         /* [A] Promote priority to prevent starvation */
         if (retries == STARVATION_MED_THRESH && eff_prio == PRIO_LOW) {
@@ -607,6 +673,8 @@ static int request_crossing(int isect_idx, Vehicle *v)
             LOG(COL_AGING C_BOLD "  ⬆  Vehicle %2d (%s) has been waiting too long"
                 " — priority raised to MEDIUM" C_RESET,
                 v->id, type_str(v->type));
+            gui_prio(v, eff_prio);
+            gui_event(EV_WARN, "#%d %s boosted to MEDIUM", v->id, type_str(v->type));
         }
         if (retries == STARVATION_HIGH_THRESH && eff_prio != PRIO_HIGH) {
             eff_prio = PRIO_HIGH;
@@ -614,32 +682,36 @@ static int request_crossing(int isect_idx, Vehicle *v)
             LOG(COL_AGING C_BOLD "  ⬆  Vehicle %2d (%s) still waiting — priority raised to HIGH"
                 " (starvation prevention)" C_RESET,
                 v->id, type_str(v->type));
+            gui_prio(v, eff_prio);
+            gui_event(EV_WARN, "#%d %s boosted to HIGH", v->id, type_str(v->type));
         }
 
-        /* Skip request while emergency is active and we are non-priority */
-        if (eff_prio != PRIO_HIGH && atomic_load(&is->emergency)) {
-            DEBUG_LOG("Veh %d skipping request (emergency active)", v->id);
-            msleep(backoff);
-            retries++;
+        /* Hold back while an emergency is active. This is not a denial, so it
+         * does not use up one of the vehicle's retries. */
+        if (v->priority != PRIO_HIGH && atomic_load(&is->emergency) > 0) {
+            DEBUG_LOG("Veh %d holding (emergency active)", v->id);
+            msleep(HIGH_PRIO_RETRY_MS);
             continue;
         }
 
-        /* Send 'R' <prio_byte> <dir_byte> atomically under the mutex */
-        char pb = prio_byte(eff_prio);
+        /* Send 'R' <prio_byte> <dir_byte> and read the reply under one lock.
+         * All vehicles here share the reply pipe, so releasing the lock
+         * before reading could hand this vehicle someone else's answer. */
+        char pb = prio_byte(v, eff_prio);
         char db = (char)('0' + (int)v->destination);
 
         pthread_mutex_lock(&is->req_mutex);
         pipe_wr(is->req_wr, MSG_CROSS_REQ);
         pipe_wr(is->req_wr, pb);
         pipe_wr(is->req_wr, db);
+        char reply = 0;
+        int  ok    = pipe_rd(is->gnt_rd, &reply);
         pthread_mutex_unlock(&is->req_mutex);
 
-        char reply = 0;
-        if (!pipe_rd(is->gnt_rd, &reply)) return 0;
-        if (!g_running)                   return 0;
+        if (!ok || !g_running) return 0;
 
         if (reply == MSG_CROSS_GRANT) {
-            v->metrics.wait_ms += now_ms() - t_start;
+            v->metrics.wait_ms += sim_ms(now_ms() - t_start);
             atomic_fetch_add(&is->metrics.total_granted, 1);
             return 1;
         }
@@ -661,18 +733,22 @@ static int request_crossing(int isect_idx, Vehicle *v)
         }
     }
 
-    v->metrics.wait_ms += now_ms() - t_start;
+    v->metrics.wait_ms += sim_ms(now_ms() - t_start);
+    if (!g_running) return 0;
+    v->metrics.gave_up++;
+    gui_event(EV_WARN, "#%d %s gave up at %s", v->id, type_str(v->type), iname(isect_idx));
     LOG(COL_DENY C_BOLD "  [%s] Vehicle %2d gave up after %d attempts and skipped this intersection." C_RESET,
         iname(isect_idx), v->id, retries);
     return 0;
 }
 
 /* Notify controller that this vehicle has finished crossing */
-static void done_crossing(int isect_idx)
+static void done_crossing(int isect_idx, const Vehicle *v)
 {
     Intersection *is = &g_isect[isect_idx];
     pthread_mutex_lock(&is->req_mutex);
     pipe_wr(is->req_wr, MSG_CROSS_DONE);
+    pipe_wr(is->req_wr, (char)('0' + (int)v->destination));
     pthread_mutex_unlock(&is->req_mutex);
 }
 
@@ -682,7 +758,10 @@ static void do_crossing(int isect_idx, Vehicle *v)
     LOG(C_BWHITE C_BOLD "  ▶  Vehicle %2d (%s) is crossing %s heading %s" C_RESET,
         v->id, type_str(v->type), iname(isect_idx), dir_str(v->destination));
 
-    int t = (v->priority == PRIO_HIGH) ? 80 : 200 + rand() % 300;
+    int t = (v->priority == PRIO_HIGH) ? EMERG_CROSS_MS : 200 + rand() % 300;
+    gui_phase(v, VP_CROSS, isect_idx, scaled(t));
+    gui_event(EV_OK, "#%d %s crossing %s, %s", v->id, type_str(v->type),
+              iname(isect_idx), dir_str(v->destination));
     msleep(t);
 
     LOG(C_DIM "     Vehicle %2d (%s) finished crossing %s." C_RESET,
@@ -767,6 +846,8 @@ static int parking_use(ParkingLot *p, Vehicle *v, int isect_idx)
     LOG(COL_PARK C_BOLD "  Vehicle %2d (%s) parked at %s  [%d/%d spots used]" C_RESET,
         v->id, type_str(v->type), p->name, used, PARKING_SPOTS);
 
+    gui_event(EV_PARK, "#%d %s parked at %s", v->id, type_str(v->type), p->name);
+
     msleep(400 + rand() % 500);  /* simulate parked duration */
 
     pthread_mutex_lock(&p->lock);
@@ -798,12 +879,9 @@ static void *vehicle_thread(void *arg)
     v->arrival_time = time(NULL);
     int home = v->origin;  /* declared BEFORE first use */
 
-    /* Register vehicle as active at its home intersection */
-    pthread_mutex_lock(&g_gui_lock);
-    g_gui.at_isect[v->id - 1] = home;
-    g_gui.crossing[v->id - 1] = 0;
-    g_gui.parked[v->id - 1]   = 0;
-    pthread_mutex_unlock(&g_gui_lock);
+    gui_prio(v, v->priority);
+    int parks = v->wants_parking && v->priority != PRIO_HIGH;
+    gui_phase(v, parks ? VP_PARK : VP_WAIT, home, 0);
 
     /* Determine color by priority */
     const char *vcol = (v->priority == PRIO_HIGH) ? COL_EMERG :
@@ -822,69 +900,47 @@ static void *vehicle_thread(void *arg)
     if (v->priority == PRIO_HIGH && g_running) {
         LOG(COL_EMERG C_BOLD "\n  ⚡ Vehicle %2d (%s) is declaring an EMERGENCY at %s" C_RESET,
             v->id, type_str(v->type), iname(home));
+        gui_event(EV_EMERG, "#%d %s: EMERGENCY at %s", v->id, type_str(v->type), iname(home));
         send_emergency_alert(home, &v->metrics);
     }
 
     /* B — Park before crossing (skipped for HIGH-priority) */
-    if (v->wants_parking && v->priority != PRIO_HIGH && g_running) {
+    if (parks && g_running) {
         LOG(COL_PARK "  Vehicle %2d pulling into the %s parking lot first" C_RESET,
             v->id, iname(home));
-
-        pthread_mutex_lock(&g_gui_lock);
-        g_gui.parked[v->id - 1] = 1;
-        pthread_mutex_unlock(&g_gui_lock);
 
         if (!parking_use(&g_parking[home], v, home))
             LOG(COL_PARK C_DIM "  Vehicle %2d skipped parking — heading straight to intersection" C_RESET,
                 v->id);
 
-        pthread_mutex_lock(&g_gui_lock);
-        g_gui.parked[v->id - 1] = 0;
-        pthread_mutex_unlock(&g_gui_lock);
+        gui_phase(v, VP_WAIT, home, 0);
     }
 
     /* C — Cross home intersection */
+    int ok = 0;
     if (g_running) {
-        if (request_crossing(home, v)) {
-
-            pthread_mutex_lock(&g_gui_lock);
-            g_gui.crossing[v->id - 1] = 1;
-            pthread_mutex_unlock(&g_gui_lock);
-
+        ok = request_crossing(home, v);
+        gui_crossed(v, ok);
+        if (ok) {
             do_crossing(home, v);
-            done_crossing(home);
-
-            pthread_mutex_lock(&g_gui_lock);
-            g_gui.crossing[v->id - 1] = 0;
-            pthread_mutex_unlock(&g_gui_lock);
+            done_crossing(home, v);
         }
     }
 
     /* D — STRAIGHT: travel to peer intersection and cross again */
     if (v->destination == DIR_STRAIGHT && g_running) {
         int peer = 1 - home;
-        msleep(150 + rand() % 200);  /* travel time between intersections */
         LOG(C_BBLUE "\n  Vehicle %2d (%s) finished at %s — now driving to %s\n" C_RESET,
             v->id, type_str(v->type), iname(home), iname(peer));
-
-        /* Update GUI: vehicle moves to peer intersection */
-        pthread_mutex_lock(&g_gui_lock);
-        g_gui.at_isect[v->id - 1] = peer;
-        pthread_mutex_unlock(&g_gui_lock);
+        gui_phase(v, VP_WAIT, peer, 0);
+        msleep(150 + rand() % 200);  /* travel time between intersections */
 
         if (g_running) {
-            if (request_crossing(peer, v)) {
-
-                pthread_mutex_lock(&g_gui_lock);
-                g_gui.crossing[v->id - 1] = 1;
-                pthread_mutex_unlock(&g_gui_lock);
-
+            ok = request_crossing(peer, v);
+            gui_crossed(v, ok);
+            if (ok) {
                 do_crossing(peer, v);
-                done_crossing(peer);
-
-                pthread_mutex_lock(&g_gui_lock);
-                g_gui.crossing[v->id - 1] = 0;
-                pthread_mutex_unlock(&g_gui_lock);
+                done_crossing(peer, v);
             }
         }
     }
@@ -895,14 +951,10 @@ static void *vehicle_thread(void *arg)
         LOG(C_BGREEN C_BOLD "\n Vehicle %2d (%s) has cleared the intersection — lifting emergency" C_RESET,
             v->id, type_str(v->type));
         send_emergency_clear(home);
+        gui_event(EV_INFO, "#%d %s has passed", v->id, type_str(v->type));
     }
 
-    /* Mark vehicle as fully done in GUI */
-    pthread_mutex_lock(&g_gui_lock);
-    g_gui.at_isect[v->id - 1] = -1;
-    g_gui.crossing[v->id - 1] =  0;
-    g_gui.parked[v->id - 1]   =  0;
-    pthread_mutex_unlock(&g_gui_lock);
+    gui_phase(v, VP_GONE, 0, 0);
 
     LOG(COL_DONE C_BOLD "\n Vehicle %2d (%s) is done."
         C_RESET "  Waited " C_BCYAN C_BOLD "%ld ms" C_RESET
@@ -916,72 +968,96 @@ static void *vehicle_thread(void *arg)
 }
 
 /* SECTION 14 — METRICS REPORTING  [D]*/
+#define BOX_W 62   /* visible characters between the borders */
+
+/* Print one box row, padding by visible width (ignores ANSI codes, counts
+ * each UTF-8 character once) so the right border always lines up. */
+static void box_row(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    int w = 0;
+    for (const char *p = buf; *p; p++) {
+        if (*p == '\033') { while (*p && *p != 'm') p++; if (!*p) break; continue; }
+        if (((unsigned char)*p & 0xC0) != 0x80) w++;
+    }
+    printf(COL_HDR "║" C_RESET "%s" C_RESET "%*s" COL_HDR "║\n" C_RESET,
+           buf, w < BOX_W ? BOX_W - w : 0, "");
+}
+
+static void box_line(const char *l, const char *r)
+{
+    printf(COL_HDR "%s", l);
+    for (int i = 0; i < BOX_W; i++) printf("═");
+    printf("%s\n" C_RESET, r);
+}
+
+typedef struct {
+    long avg_wait, max_wait, denials, boosted, gave_up, avg_emerg;
+} Summary;
+
+static Summary summarise(void)
+{
+    Summary s = { 0, 0, 0, 0, 0, 0 };
+    long emerg = 0;
+    for (int i = 0; i < NUM_VEHICLES; i++) {
+        const VehicleMetrics *m = &g_vehicles[i].metrics;
+        s.avg_wait += m->wait_ms;
+        s.denials  += m->denials;
+        s.boosted  += m->aged;
+        s.gave_up  += m->gave_up;
+        if (m->wait_ms > s.max_wait) s.max_wait = m->wait_ms;
+        if (g_vehicles[i].priority == PRIO_HIGH) { s.avg_emerg += m->emerg_latency_ms; emerg++; }
+    }
+    s.avg_wait /= NUM_VEHICLES;
+    if (emerg) s.avg_emerg /= emerg;
+    return s;
+}
+
 static void print_metrics(void)
 {
-    long total_wait    = 0;
-    long max_wait      = 0;
-    long total_denials = 0;
-    long aged_count    = 0;
-    long total_emerg   = 0;
-    long emerg_count   = 0;
-
-    for (int i = 0; i < NUM_VEHICLES; i++) {
-        Vehicle *v = &g_vehicles[i];
-        total_wait    += v->metrics.wait_ms;
-        total_denials += v->metrics.denials;
-        aged_count    += v->metrics.aged;
-        if (v->metrics.wait_ms > max_wait)
-            max_wait = v->metrics.wait_ms;
-        if (v->metrics.emerg_latency_ms > 0) {
-            total_emerg += v->metrics.emerg_latency_ms;
-            emerg_count++;
-        }
-    }
-
-    long avg_wait  = NUM_VEHICLES ? total_wait / NUM_VEHICLES : 0;
-    long avg_emerg = emerg_count  ? total_emerg / emerg_count : 0;
+    Summary s = summarise();
 
     printf("\n");
-    printf(COL_HDR C_BOLD
-"╔══════════════════════════════════════════════════════════════╗\n"
-"║              SIMULATION COMPLETE — FINAL REPORT             ║\n"
-"╠══════════════════════════════════════════════════════════════╣\n"
-C_RESET);
-
-    printf(C_BOLD C_BWHITE "║  OVERALL                                                     ║\n" C_RESET);
-    printf("║   %-30s " C_BWHITE C_BOLD "%-28d" C_RESET "║\n", "Vehicles simulated",      NUM_VEHICLES);
-    printf("║   %-30s " COL_DENY  C_BOLD "%-28ld" C_RESET "║\n","Total crossing denials",  total_denials);
-    printf("║   %-30s " COL_AGING C_BOLD "%-28ld" C_RESET "║\n","Vehicles priority-boosted",aged_count);
-
-    printf(COL_HDR C_BOLD "╠══════════════════════════════════════════════════════════════╣\n" C_RESET);
-    printf(C_BOLD C_BWHITE "║  WAIT TIMES                                                  ║\n" C_RESET);
-    printf("║   %-30s " C_BCYAN C_BOLD "%-28ld" C_RESET "║\n", "Average wait (ms)",       avg_wait);
-    printf("║   %-30s " C_BCYAN C_BOLD "%-28ld" C_RESET "║\n", "Longest wait (ms)",       max_wait);
-    printf("║   %-30s " COL_EMERG C_BOLD "%-28ld" C_RESET "║\n","Avg emergency response (ms)",avg_emerg);
-
-    printf(COL_HDR C_BOLD "╠══════════════════════════════════════════════════════════════╣\n" C_RESET);
-    printf(C_BOLD C_BWHITE "║  PER INTERSECTION                                            ║\n" C_RESET);
-
-    for (int i = 0; i < NUM_ISECT; i++) {
-        long g = (long)atomic_load(&g_isect[i].metrics.total_granted);
-        long d = (long)atomic_load(&g_isect[i].metrics.total_denied);
-        long e = (long)atomic_load(&g_isect[i].metrics.emerg_events);
-        printf("║   " C_BOLD COL_HDR "%-3s" C_RESET
-               "   Granted " COL_GRANT C_BOLD "%-6ld" C_RESET
-               "  Denied "   COL_DENY  C_BOLD "%-6ld" C_RESET
-               "  Emergencies " COL_EMERG C_BOLD "%-13ld" C_RESET "║\n",
-               iname(i), g, d, e);
-    }
-
-    printf(COL_HDR C_BOLD "╠══════════════════════════════════════════════════════════════╣\n" C_RESET);
-    printf(C_BOLD C_BWHITE "║  SAFETY GUARANTEES                                           ║\n" C_RESET);
-    printf("║   " C_BGREEN "✔" C_RESET "  No deadlocks — one central arbiter per intersection    ║\n");
-    printf("║   " C_BGREEN "✔" C_RESET "  No starvation — priority boosted after %2d retries      ║\n", STARVATION_MED_THRESH);
-    printf("║   " C_BGREEN "✔" C_RESET "  No direction monopoly — max %d vehicles per direction   ║\n", DIR_QUOTA_MAX);
-    printf("║   " C_BGREEN "✔" C_RESET "  Emergencies wait for safe clearance, never force-stop  ║\n");
-    printf(COL_HDR C_BOLD
-"╚══════════════════════════════════════════════════════════════╝\n"
-C_RESET "\n");
+    box_line("╔", "╗");
+    box_row(C_BOLD COL_HDR "  %s", g_running ? "SIMULATION COMPLETE — FINAL REPORT"
+                                             : "STOPPED EARLY — PARTIAL REPORT");
+    box_line("╠", "╣");
+    box_row(C_BOLD "  OVERALL");
+    box_row("   %-32s" C_BOLD "%d",            "Vehicles simulated",        NUM_VEHICLES);
+    box_row("   %-32s" COL_DENY  C_BOLD "%ld", "Total crossing denials",    s.denials);
+    box_row("   %-32s" COL_AGING C_BOLD "%ld", "Vehicles priority-boosted", s.boosted);
+    box_row("   %-32s" COL_AGING C_BOLD "%ld", "Crossings abandoned",       s.gave_up);
+    box_line("╠", "╣");
+    box_row(C_BOLD "  WAIT TIMES");
+    box_row("   %-32s" C_BCYAN   C_BOLD "%ld", "Average wait (ms)",             s.avg_wait);
+    box_row("   %-32s" C_BCYAN   C_BOLD "%ld", "Longest wait (ms)",             s.max_wait);
+    if (s.avg_emerg > 0)
+        box_row("   %-32s" COL_EMERG C_BOLD "%ld", "Avg emergency signal (ms)", s.avg_emerg);
+    else
+        box_row("   %-32s" COL_EMERG C_BOLD "< 1",  "Avg emergency signal (ms)");
+    box_line("╠", "╣");
+    box_row(C_BOLD "  PER INTERSECTION");
+    for (int i = 0; i < NUM_ISECT; i++)
+        box_row("   " C_BOLD "%s" C_RESET "   Granted " COL_GRANT C_BOLD "%-5ld" C_RESET
+                " Denied " COL_DENY C_BOLD "%-5ld" C_RESET
+                " Emergencies " COL_EMERG C_BOLD "%ld", iname(i),
+                (long)atomic_load(&g_isect[i].metrics.total_granted),
+                (long)atomic_load(&g_isect[i].metrics.total_denied),
+                (long)atomic_load(&g_isect[i].metrics.emerg_events));
+    box_line("╠", "╣");
+    box_row(C_BOLD "  SCHEDULING RULES");
+    box_row("   • One controller decides every crossing at an intersection");
+    box_row("   • Priority is raised after %d and %d denied attempts",
+            STARVATION_MED_THRESH, STARVATION_HIGH_THRESH);
+    box_row("   • At most %d vehicles per direction before a full clear", DIR_QUOTA_MAX);
+    box_row("   • Emergencies wait for the intersection to clear");
+    box_line("╚", "╝");
+    printf("\n");
     fflush(stdout);
 }
 
@@ -989,21 +1065,17 @@ C_RESET "\n");
 static void print_banner(void)
 {
     printf("\n");
-    printf(COL_HDR C_BOLD
-           "╔══════════════════════════════════════════════════════════════╗\n"
-           "║  OS PROJECT SPRING 2026 — DUAL INTERSECTION SIM  v3         ║\n"
-           "║  F10 & F11  |  fork/pipe  |  pthread  |  semaphore  | SIGINT║\n"
-           "╠══════════════════════════════════════════════════════════════╣\n"
-           C_RESET COL_HDR
-           "║  " C_CYAN  "Aging    " COL_HDR ": LOW→MED→HIGH on starvation (retries %2d/%2d)          ║\n"
-           "║  " C_CYAN  "Emergency" COL_HDR ": waits for intersection to physically clear       ║\n"
-           "║  " C_CYAN  "Fairness " COL_HDR ": direction quota=%d, exponential backoff           ║\n"
-           "║  " C_CYAN  "Metrics  " COL_HDR ": wait_ms, denials, emerg latency — see end report   ║\n"
-           C_BOLD
-           "╚══════════════════════════════════════════════════════════════╝\n"
-           C_RESET "\n",
-           STARVATION_MED_THRESH, STARVATION_HIGH_THRESH,
-           DIR_QUOTA_MAX);
+    box_line("╔", "╗");
+    box_row(C_BOLD COL_HDR "  OS PROJECT SPRING 2026 — DUAL INTERSECTION SIMULATOR");
+    box_row(C_DIM "  F10 & F11 | fork + pipes | pthreads | semaphores | signals");
+    box_line("╠", "╣");
+    box_row(C_CYAN "  Aging      " C_RESET "LOW → MEDIUM → HIGH after %d / %d denials",
+            STARVATION_MED_THRESH, STARVATION_HIGH_THRESH);
+    box_row(C_CYAN "  Emergency  " C_RESET "waits for the intersection to clear");
+    box_row(C_CYAN "  Fairness   " C_RESET "direction quota of %d, exponential backoff", DIR_QUOTA_MAX);
+    box_row(C_CYAN "  Metrics    " C_RESET "see the report at the end");
+    box_line("╚", "╝");
+    printf("\n");
 }
 
 static void print_vehicles(void)
@@ -1123,156 +1195,942 @@ static void cleanup(void)
         parking_destroy(&g_parking[i]);
         pthread_mutex_destroy(&g_isect[i].req_mutex);
     }
-    pthread_mutex_destroy(&g_print_lock);
-
     LOG(C_DIM "[SIM] ── CLEANUP COMPLETE ──" C_RESET);
+    pthread_mutex_destroy(&g_print_lock);
 }
 
-/*SECTION 18 — SDL2 GUI THREAD */
+/* SECTION 18 — SDL2 GUI THREAD
+ *
+ * Every approach lane carries one direction, laid out so that paths on screen
+ * cross exactly when the CONFLICT matrix says they do (F11 is F10 rotated 180°):
+ *     STRAIGHT  main road, inner lane  -> continues to the other intersection
+ *     LEFT      side road, inner lane  -> cuts across the main road
+ *     RIGHT     side road, outer lane  -> stays in the outer lane
+ */
+#define WIN_W    1280
+#define WIN_H     800
+#define MAP_TOP    56
+#define MAP_BOT   616
+#define ROAD_Y    336              /* centre of the main road            */
+#define LANE       26
+#define ROAD_HALF  52              /* two lanes each way                 */
+#define SLOT0     106              /* first queue position, from centre  */
+#define SLOT_GAP   50
+#define EXIT_D    112              /* a crossing ends this far out       */
+#define PATH_MAX_PTS 160
 
-/* One color per vehicle type */
-static SDL_Color gui_vehicle_color(VehicleType t)
+static const float ISECT_X[NUM_ISECT] = { 330.0f, 950.0f };
+
+static const SDL_Color K_TEXT   = { 232, 236, 243, 255 };
+static const SDL_Color K_MUTED  = { 148, 158, 176, 255 };
+static const SDL_Color K_GREEN  = {  74, 210, 128, 255 };
+static const SDL_Color K_RED    = { 245,  88,  88, 255 };
+static const SDL_Color K_AMBER  = { 250, 184,  62, 255 };
+static const SDL_Color K_BLUE   = {  96, 165, 250, 255 };
+static const SDL_Color K_SLATE  = {  70,  80, 100, 255 };
+static const SDL_Color K_WHITE  = { 255, 255, 255, 255 };
+
+/* ── Small anti-aliased software canvas, used once to build textures ── */
+typedef struct { int w, h; float s; Uint32 *px; } Canvas;
+
+static Canvas cv_new(int w, int h, float scale)
 {
-    switch (t) {
-        case AMBULANCE:  return (SDL_Color){ 220,  50,  50, 255 }; /* red    */
-        case FIRETRUCK:  return (SDL_Color){ 255, 140,   0, 255 }; /* orange */
-        case BUS:        return (SDL_Color){  50, 100, 220, 255 }; /* blue   */
-        case CAR:        return (SDL_Color){  60, 180,  60, 255 }; /* green  */
-        case BIKE:       return (SDL_Color){ 200, 200,   0, 255 }; /* yellow */
-        case TRACTOR:    return (SDL_Color){ 160, 100,  50, 255 }; /* brown  */
-        default:         return (SDL_Color){ 180, 180, 180, 255 };
+    Canvas c = { (int)(w * scale), (int)(h * scale), scale, NULL };
+    c.px = calloc((size_t)c.w * c.h, sizeof(Uint32));
+    return c;
+}
+
+static void cv_blend(Canvas *c, int x, int y, SDL_Color k, float cov)
+{
+    Uint32 *p = &c->px[y * c->w + x];
+    float a  = cov * k.a / 255.0f;
+    float da = (*p >> 24) / 255.0f;
+    float oa = a + da * (1 - a);
+    if (oa <= 0) return;
+    float ch[3] = { (*p >> 16) & 255, (*p >> 8) & 255, *p & 255 };
+    float sr[3] = { k.r, k.g, k.b };
+    Uint32 out  = (Uint32)(oa * 255 + 0.5f) << 24;
+    for (int i = 0; i < 3; i++) {
+        float v = (sr[i] * a + ch[i] * da * (1 - a)) / oa;
+        out |= (Uint32)(v + 0.5f) << (16 - 8 * i);
     }
+    *p = out;
 }
 
-/* Render a small text label using SDL_ttf */
-static void gui_label(SDL_Renderer *ren, TTF_Font *font,
-                       const char *text, int x, int y, SDL_Color col)
+/* Filled rounded rectangle (a circle when r is half the size) */
+static void cv_rect(Canvas *c, float x, float y, float w, float h, float r, SDL_Color k)
 {
-    SDL_Surface *sur = TTF_RenderText_Blended(font, text, col);
+    if (!c->px) return;
+    x *= c->s; y *= c->s; w *= c->s; h *= c->s; r *= c->s;
+    int x0 = (int)floorf(x) - 1, x1 = (int)ceilf(x + w) + 1;
+    int y0 = (int)floorf(y) - 1, y1 = (int)ceilf(y + h) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > c->w) x1 = c->w;
+    if (y1 > c->h) y1 = c->h;
+    float cx = x + w / 2, cy = y + h / 2;
+    for (int j = y0; j < y1; j++)
+        for (int i = x0; i < x1; i++) {
+            float dx = fabsf(i + 0.5f - cx) - (w / 2 - r);
+            float dy = fabsf(j + 0.5f - cy) - (h / 2 - r);
+            float d  = hypotf(fmaxf(dx, 0), fmaxf(dy, 0)) + fminf(fmaxf(dx, dy), 0) - r;
+            float cov = 0.5f - d;
+            if (cov > 0) cv_blend(c, i, j, k, cov > 1 ? 1 : cov);
+        }
+}
+
+static void cv_circle(Canvas *c, float x, float y, float r, SDL_Color k)
+{
+    cv_rect(c, x - r, y - r, 2 * r, 2 * r, r, k);
+}
+
+static SDL_Texture *cv_texture(SDL_Renderer *ren, Canvas *c)
+{
+    if (!c->px) return NULL;
+    SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                       SDL_TEXTUREACCESS_STATIC, c->w, c->h);
+    if (t) {
+        SDL_UpdateTexture(t, NULL, c->px, c->w * 4);
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    }
+    free(c->px);
+    c->px = NULL;
+    return t;
+}
+
+/* ── GUI context ── */
+typedef struct {
+    SDL_Renderer *ren;
+    TTF_Font     *small, *body, *bold, *big;
+    SDL_Texture  *map, *hud, *dot, *glow, *shadow, *pill, *card;
+    SDL_Texture  *veh[NUM_TYPES];
+} Gui;
+
+typedef struct { float x[PATH_MAX_PTS], y[PATH_MAX_PTS], len[PATH_MAX_PTS]; int n; } Path;
+
+typedef struct {
+    int    seq, visible, order, bay, overtaking;
+    VehPhase phase;
+    int    isect;
+    float  x, y, ang, alpha;
+    float  d;               /* distance to the intersection centre, along the lane */
+    Path   path;
+    Uint32 t0, dur;
+    /* a copy that drives off or fades while the vehicle appears elsewhere */
+    int    ghost;
+    Path   gpath;
+    Uint32 g0;
+    float  gang;
+} Anim;
+
+static const float VEH_LEN[NUM_TYPES] = { 40, 46, 48, 33, 30, 32 };
+static const float VEH_WID[NUM_TYPES] = { 20, 20, 20, 18, 14, 21 };
+
+/* Vehicles are drawn facing east at 3x size */
+static SDL_Texture *make_vehicle(SDL_Renderer *ren, VehicleType t)
+{
+    float L = VEH_LEN[t], W = VEH_WID[t];
+    Canvas c = cv_new((int)L + 4, (int)W + 4, 3);
+    const SDL_Color glass = { 34, 46, 64, 255 }, tyre = { 22, 24, 30, 255 };
+    const SDL_Color light = { 255, 244, 190, 255 }, tail = { 200, 40, 40, 255 };
+    float x = 2, y = 2;
+
+    if (t == BIKE) {
+        SDL_Color yellow = { 250, 204, 21, 255 };
+        cv_rect(&c, x, y + 5, 9, 4, 2, tyre);
+        cv_rect(&c, x + 21, y + 5, 9, 4, 2, tyre);
+        cv_rect(&c, x + 3, y + 3.5f, 22, 7, 3.5f, yellow);
+        cv_rect(&c, x + 20, y, 3, 14, 1.5f, (SDL_Color){ 190, 196, 206, 255 });
+        cv_rect(&c, x + 9, y + 1.5f, 8, 11, 4, (SDL_Color){ 224, 92, 40, 255 });
+        cv_circle(&c, x + 14, y + 7, 3.6f, (SDL_Color){ 255, 236, 150, 255 });
+        return cv_texture(ren, &c);
+    }
+    if (t == TRACTOR) {
+        SDL_Color body = { 202, 112, 40, 255 };
+        cv_rect(&c, x, y, 14, 6, 2, tyre);
+        cv_rect(&c, x, y + W - 6, 14, 6, 2, tyre);
+        cv_rect(&c, x + 22, y + 2, 8, 4, 1.5f, tyre);
+        cv_rect(&c, x + 22, y + W - 6, 8, 4, 1.5f, tyre);
+        cv_rect(&c, x + 13, y + 5.5f, 18, W - 11, 2.5f, body);
+        cv_rect(&c, x + 2, y + 4, 14, W - 8, 3, body);
+        cv_rect(&c, x + 4, y + 6, 10, W - 12, 2, glass);
+        cv_circle(&c, x + 24, y + W / 2, 1.6f, tyre);
+        return cv_texture(ren, &c);
+    }
+
+    SDL_Color body = (t == AMBULANCE) ? (SDL_Color){ 246, 248, 252, 255 }
+                   : (t == FIRETRUCK) ? (SDL_Color){ 214,  40,  40, 255 }
+                   : (t == BUS)       ? (SDL_Color){  52, 120, 232, 255 }
+                                      : (SDL_Color){  46, 184, 110, 255 };
+    for (int i = 0; i < 2; i++) {
+        float wx = i ? x + L - 12 : x + 5;
+        cv_rect(&c, wx, y - 1, 7, W + 2, 1.5f, tyre);
+    }
+    cv_rect(&c, x, y, L, W, t == CAR ? 6 : 3.5f, body);
+    cv_rect(&c, x + L - 2.5f, y + 2, 2, 4, 1, light);
+    cv_rect(&c, x + L - 2.5f, y + W - 6, 2, 4, 1, light);
+    cv_rect(&c, x + 0.5f, y + 2, 1.6f, 4, 0.8f, tail);
+    cv_rect(&c, x + 0.5f, y + W - 6, 1.6f, 4, 0.8f, tail);
+
+    if (t == CAR) {
+        cv_rect(&c, x + 6, y + 2.5f, 19, W - 5, 4, glass);
+        cv_rect(&c, x + 10, y + 2.5f, 10, W - 5, 2, (SDL_Color){ 66, 206, 130, 255 });
+    } else if (t == BUS) {
+        cv_rect(&c, x + L - 7, y + 2, 4, W - 4, 1.5f, glass);
+        for (int i = 0; i < 5; i++) {
+            cv_rect(&c, x + 4 + i * 7, y + 1.2f, 5, 2.4f, 0.8f, glass);
+            cv_rect(&c, x + 4 + i * 7, y + W - 3.6f, 5, 2.4f, 0.8f, glass);
+        }
+        cv_rect(&c, x + 8, y + 7, 10, 6, 1.5f, (SDL_Color){ 122, 170, 246, 255 });
+        cv_rect(&c, x + 23, y + 7, 10, 6, 1.5f, (SDL_Color){ 122, 170, 246, 255 });
+    } else if (t == AMBULANCE) {
+        SDL_Color red = { 222, 44, 44, 255 };
+        cv_rect(&c, x + L - 10, y + 2, 5, W - 4, 1.5f, glass);
+        cv_rect(&c, x + 2, y + 1.5f, 25, 2, 0, red);
+        cv_rect(&c, x + 2, y + W - 3.5f, 25, 2, 0, red);
+        cv_rect(&c, x + 8, y + W / 2 - 1.6f, 11, 3.2f, 0, red);
+        cv_rect(&c, x + 11.9f, y + W / 2 - 5.5f, 3.2f, 11, 0, red);
+    } else {
+        SDL_Color rail = { 226, 230, 238, 255 };
+        cv_rect(&c, x + L - 9, y + 2, 5, W - 4, 1.5f, glass);
+        cv_rect(&c, x + 3, y + 5, 30, 1.6f, 0, rail);
+        cv_rect(&c, x + 3, y + W - 6.6f, 30, 1.6f, 0, rail);
+        for (int i = 0; i < 6; i++)
+            cv_rect(&c, x + 5 + i * 5, y + 5, 1.5f, W - 10, 0, rail);
+    }
+    return cv_texture(ren, &c);
+}
+
+/* Parking bay centre; bay 0-4 upper row, 5-9 lower row */
+static float lot_x(int isect) { return isect == 0 ? 22 : 1032; }
+#define LOT_Y 414
+#define LOT_W 226
+#define LOT_H 190
+
+static void bay_pos(int isect, int bay, float *x, float *y)
+{
+    *x = lot_x(isect) + 33 + (bay % 5) * 40;
+    *y = bay < 5 ? LOT_Y + 34 : LOT_Y + LOT_H - 34;
+}
+
+static void draw_tree(Canvas *c, float x, float y, float r)
+{
+    cv_circle(c, x + 3, y + 4, r, (SDL_Color){ 0, 0, 0, 50 });
+    cv_circle(c, x, y, r, (SDL_Color){ 44, 112, 70, 255 });
+    cv_circle(c, x - r * 0.25f, y - r * 0.25f, r * 0.62f, (SDL_Color){ 62, 138, 86, 255 });
+}
+
+static void draw_building(Canvas *c, float x, float y, float w, float h, SDL_Color k)
+{
+    cv_rect(c, x + 5, y + 6, w, h, 5, (SDL_Color){ 0, 0, 0, 60 });
+    cv_rect(c, x, y, w, h, 5, k);
+    SDL_Color in = { (Uint8)(k.r * 0.86f), (Uint8)(k.g * 0.86f), (Uint8)(k.b * 0.86f), 255 };
+    cv_rect(c, x + 6, y + 6, w - 12, h - 12, 3, in);
+    cv_rect(c, x + 14, y + 14, 16, 11, 2, k);
+    cv_rect(c, x + w - 32, y + h - 26, 18, 12, 2, k);
+}
+
+static SDL_Texture *make_map(SDL_Renderer *ren)
+{
+    Canvas c = cv_new(WIN_W, WIN_H, 1);
+    const SDL_Color grass = { 58, 94, 70, 255 }, path = { 150, 154, 160, 255 };
+    const SDL_Color road  = { 52, 56, 66, 255 }, line = { 226, 230, 236, 255 };
+    const SDL_Color faint = { 226, 230, 236, 150 }, mid = { 236, 184, 60, 255 };
+    const float R = ROAD_HALF, P = ROAD_HALF + 9;
+
+    cv_rect(&c, 0, 0, WIN_W, WIN_H, 0, grass);
+
+    /* Pavements, then asphalt */
+    for (int pass = 0; pass < 2; pass++) {
+        float h = pass ? R : P;
+        SDL_Color k = pass ? road : path;
+        cv_rect(&c, -20, ROAD_Y - h, WIN_W + 40, 2 * h, 0, k);
+        for (int i = 0; i < NUM_ISECT; i++)
+            cv_rect(&c, ISECT_X[i] - h, 0, 2 * h, WIN_H, 0, k);
+    }
+
+    /* Lane markings, broken at each intersection */
+    for (float x = 4; x < WIN_W; x += 26) {
+        if (fabsf(x + 7 - ISECT_X[0]) < 96 || fabsf(x + 7 - ISECT_X[1]) < 96) continue;
+        cv_rect(&c, x, ROAD_Y - LANE - 1, 14, 2, 0, faint);
+        cv_rect(&c, x, ROAD_Y + LANE - 1, 14, 2, 0, faint);
+    }
+    float seg[3][2] = { { 0, ISECT_X[0] - 82 }, { ISECT_X[0] + 82, ISECT_X[1] - 82 },
+                        { ISECT_X[1] + 82, WIN_W } };
+    for (int i = 0; i < 3; i++) {
+        cv_rect(&c, seg[i][0], ROAD_Y - 3, seg[i][1] - seg[i][0], 2, 0, mid);
+        cv_rect(&c, seg[i][0], ROAD_Y + 1, seg[i][1] - seg[i][0], 2, 0, mid);
+    }
+    for (int i = 0; i < NUM_ISECT; i++) {
+        float cx = ISECT_X[i], cy = ROAD_Y;
+        for (float y = MAP_TOP + 4; y < MAP_BOT; y += 26) {
+            if (fabsf(y + 7 - cy) < 96) continue;
+            cv_rect(&c, cx - LANE - 1, y, 2, 14, 0, faint);
+            cv_rect(&c, cx + LANE - 1, y, 2, 14, 0, faint);
+        }
+        for (int k = -1; k <= 1; k += 2) {
+            float y0 = k < 0 ? 0 : cy + 82;
+            float yh = k < 0 ? cy - 82 : WIN_H - y0;
+            cv_rect(&c, cx - 3, y0, 2, yh, 0, mid);
+            cv_rect(&c, cx + 1, y0, 2, yh, 0, mid);
+            /* Zebra crossings */
+            for (float o = -R + 4; o < R - 3; o += 10) {
+                cv_rect(&c, cx + (k < 0 ? -74 : 58), cy + o, 16, 5, 0, line);
+                cv_rect(&c, cx + o, cy + (k < 0 ? -74 : 58), 5, 16, 0, line);
+            }
+        }
+        /* Stop lines on the incoming half of every arm */
+        cv_rect(&c, cx - 82, cy + 3, 3, R - 5, 0, line);
+        cv_rect(&c, cx + 79, cy - R + 2, 3, R - 5, 0, line);
+        cv_rect(&c, cx - R + 2, cy - 82, R - 5, 3, 0, line);
+        cv_rect(&c, cx + 3, cy + 79, R - 5, 3, 0, line);
+    }
+
+    /* Parking lots */
+    for (int i = 0; i < NUM_ISECT; i++) {
+        float x = lot_x(i);
+        cv_rect(&c, x - 4, LOT_Y - 4, LOT_W + 8, LOT_H + 8, 9, path);
+        cv_rect(&c, x, LOT_Y, LOT_W, LOT_H, 6, (SDL_Color){ 64, 69, 80, 255 });
+        for (int b = 0; b <= 5; b++) {
+            cv_rect(&c, x + 12 + b * 40, LOT_Y + 5, 2, 58, 0, faint);
+            cv_rect(&c, x + 12 + b * 40, LOT_Y + LOT_H - 63, 2, 58, 0, faint);
+        }
+        /* Driveway to the outside edge */
+        if (i == 0) cv_rect(&c, 0, LOT_Y + 72, x + 2, 46, 0, (SDL_Color){ 64, 69, 80, 255 });
+        else        cv_rect(&c, x + LOT_W - 2, LOT_Y + 72, 40, 46, 0, (SDL_Color){ 64, 69, 80, 255 });
+    }
+
+    /* City blocks and trees */
+    draw_building(&c, 432,  84, 120, 86, (SDL_Color){ 196, 178, 158, 255 });
+    draw_building(&c, 580,  84, 128, 60, (SDL_Color){ 170, 184, 200, 255 });
+    draw_building(&c, 736,  84, 104, 96, (SDL_Color){ 204, 166, 148, 255 });
+    draw_building(&c, 432, 470, 108, 116, (SDL_Color){ 172, 182, 196, 255 });
+    draw_building(&c, 572, 500, 136, 88, (SDL_Color){ 200, 184, 156, 255 });
+    draw_building(&c, 740, 470, 104, 116, (SDL_Color){ 186, 170, 184, 255 });
+    draw_building(&c,  30,  84, 110, 74, (SDL_Color){ 196, 178, 158, 255 });
+    draw_building(&c, 1142, 84, 108, 74, (SDL_Color){ 170, 184, 200, 255 });
+    static const float trees[][3] = {
+        { 36, 200, 15 }, { 74, 234, 12 }, { 116, 206, 14 }, { 160, 240, 11 }, { 176, 96, 13 },
+        { 440, 236, 13 }, { 480, 214, 15 }, { 530, 242, 11 }, { 596, 196, 14 }, { 646, 236, 12 },
+        { 694, 200, 15 }, { 770, 238, 12 }, { 826, 220, 14 }, { 862, 100, 12 },
+        { 430, 430, 13 }, { 500, 432, 11 }, { 590, 452, 14 }, { 640, 436, 11 }, { 700, 456, 13 },
+        { 800, 432, 13 }, { 858, 440, 11 }, { 1118, 240, 12 }, { 1160, 204, 15 }, { 1210, 236, 12 },
+        { 1250, 196, 14 }, { 1112, 96, 12 },
+    };
+    for (size_t i = 0; i < sizeof(trees) / sizeof(trees[0]); i++)
+        draw_tree(&c, trees[i][0], trees[i][1], trees[i][2]);
+    return cv_texture(ren, &c);
+}
+
+/* Header and dashboard; the map area stays transparent */
+static SDL_Texture *make_hud(SDL_Renderer *ren)
+{
+    Canvas c = cv_new(WIN_W, WIN_H, 1);
+    const SDL_Color bar = { 17, 21, 30, 255 }, card = { 28, 34, 46, 255 };
+    cv_rect(&c, 0, 0, WIN_W, MAP_TOP, 0, bar);
+    cv_rect(&c, 0, MAP_BOT, WIN_W, WIN_H - MAP_BOT, 0, bar);
+    cv_rect(&c,  16, MAP_BOT + 12, 280, 160, 10, card);
+    cv_rect(&c, 312, MAP_BOT + 12, 280, 160, 10, card);
+    cv_rect(&c, 608, MAP_BOT + 12, 340, 160, 10, card);
+    cv_rect(&c, 964, MAP_BOT + 12, 300, 160, 10, card);
+    return cv_texture(ren, &c);
+}
+
+/* ── Drawing helpers ── */
+static int text_width(TTF_Font *f, const char *s)
+{
+    int w = 0;
+    if (f) TTF_SizeUTF8(f, s, &w, NULL);
+    return w;
+}
+
+/* align: 0 left, 1 centre, 2 right */
+static void text(Gui *g, TTF_Font *f, const char *s, float x, float y, SDL_Color k, int align)
+{
+    if (!f || !*s) return;
+    SDL_Surface *sur = TTF_RenderUTF8_Blended(f, s, k);
     if (!sur) return;
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, sur);
-    SDL_Rect dst = { x, y, sur->w, sur->h };
-    SDL_RenderCopy(ren, tex, NULL, &dst);
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(g->ren, sur);
+    SDL_Rect d = { (int)(x - (align == 1 ? sur->w / 2.0f : align == 2 ? sur->w : 0)),
+                   (int)y, sur->w, sur->h };
+    SDL_SetTextureAlphaMod(tex, k.a);
+    SDL_RenderCopy(g->ren, tex, NULL, &d);
     SDL_DestroyTexture(tex);
     SDL_FreeSurface(sur);
 }
 
-/* Draw one intersection: road cross + parking dots + emergency flash */
-static void gui_draw_intersection(SDL_Renderer *ren, TTF_Font *font,
-                                   int cx, int cy, int idx)
+static void sprite(Gui *g, SDL_Texture *t, float cx, float cy, float w, float h,
+                   float deg, SDL_Color k, float alpha)
 {
-    int emerg = atomic_load(&g_isect[idx].emergency);
+    SDL_FRect d = { cx - w / 2, cy - h / 2, w, h };
+    SDL_SetTextureColorMod(t, k.r, k.g, k.b);
+    SDL_SetTextureAlphaMod(t, (Uint8)(255 * (alpha < 0 ? 0 : alpha > 1 ? 1 : alpha)));
+    SDL_RenderCopyExF(g->ren, t, NULL, &d, deg, NULL, SDL_FLIP_NONE);
+}
 
-    /* Road arms — red tint during emergency */
-    SDL_SetRenderDrawColor(ren,
-        emerg ? 140 : 80,
-        emerg ?  30 : 80,
-        emerg ?  30 : 80, 255);
-    SDL_Rect h = { cx - 130, cy - 22, 260,  44 };
-    SDL_Rect v = { cx -  22, cy - 130, 44, 260 };
-    SDL_RenderFillRect(ren, &h);
-    SDL_RenderFillRect(ren, &v);
+static void fill(Gui *g, float x, float y, float w, float h, SDL_Color k)
+{
+    SDL_FRect r = { x, y, w, h };
+    SDL_SetRenderDrawColor(g->ren, k.r, k.g, k.b, k.a);
+    SDL_RenderFillRectF(g->ren, &r);
+}
 
-    /* Centre box */
-    SDL_SetRenderDrawColor(ren,
-        emerg ? 180 : 100,
-        emerg ?  40 : 100,
-        emerg ?  40 : 100, 255);
-    SDL_Rect centre = { cx - 22, cy - 22, 44, 44 };
-    SDL_RenderFillRect(ren, &centre);
+/* Rounded pill of any width: two caps and a centre */
+static void pill(Gui *g, float x, float y, float w, float h, SDL_Color k, float alpha)
+{
+    SDL_SetTextureColorMod(g->pill, k.r, k.g, k.b);
+    SDL_SetTextureAlphaMod(g->pill, (Uint8)(alpha * 255));
+    if (w < h) w = h;
+    SDL_Rect  sl = { 0, 0, 32, 64 }, sm = { 31, 0, 2, 64 }, sr = { 32, 0, 32, 64 };
+    SDL_FRect dl = { x, y, h / 2, h }, dm = { x + h / 2, y, w - h, h };
+    SDL_FRect dr = { x + w - h / 2, y, h / 2, h };
+    SDL_RenderCopyF(g->ren, g->pill, &sl, &dl);
+    if (w > h) SDL_RenderCopyF(g->ren, g->pill, &sm, &dm);
+    SDL_RenderCopyF(g->ren, g->pill, &sr, &dr);
+}
 
-    /* Intersection name label */
-    SDL_Color white = { 255, 255, 255, 255 };
-    gui_label(ren, font, iname(idx), cx - 10, cy - 8, white);
+static SDL_Color prio_color(Priority p)
+{
+    return p == PRIO_HIGH ? (SDL_Color){ 220, 50, 50, 255 }
+         : p == PRIO_MEDIUM ? (SDL_Color){ 208, 134, 16, 255 } : K_SLATE;
+}
 
-    /* Parking lot fill count */
-    pthread_mutex_lock(&g_parking[idx].lock);
-    int parked = g_parking[idx].parked_count;
-    pthread_mutex_unlock(&g_parking[idx].lock);
+static const char *type_name(VehicleType t)
+{
+    static const char *n[] = { "Ambulance", "Fire truck", "Bus", "Car", "Bike", "Tractor" };
+    return n[(int)t];
+}
 
-    SDL_Color grey = { 180, 180, 180, 255 };
-    char park_buf[32];
-    snprintf(park_buf, sizeof(park_buf), "Parking: %d/%d", parked, PARKING_SPOTS);
-    gui_label(ren, font, park_buf, cx - 40, cy + 145, grey);
+/* ── Paths ── */
+static void path_add(Path *p, float x, float y)
+{
+    if (p->n >= PATH_MAX_PTS) return;
+    p->len[p->n] = p->n ? p->len[p->n - 1] + hypotf(x - p->x[p->n - 1], y - p->y[p->n - 1]) : 0;
+    p->x[p->n] = x;
+    p->y[p->n] = y;
+    p->n++;
+}
 
-    /* One dot per parking spot — green = occupied, dark = free */
-    for (int s = 0; s < PARKING_SPOTS; s++) {
-        SDL_SetRenderDrawColor(ren,
-            s < parked ?  80 :  40,
-            s < parked ? 200 :  60,
-            s < parked ?  80 :  40, 255);
-        SDL_Rect dot = { cx - 45 + s * 11, cy + 135, 9, 9 };
-        SDL_RenderFillRect(ren, &dot);
+static void path_bezier(Path *p, float x1, float y1, float x2, float y2, float x3, float y3)
+{
+    if (!p->n) return;
+    float x0 = p->x[p->n - 1], y0 = p->y[p->n - 1];
+    for (int i = 1; i <= 24; i++) {
+        float t = i / 24.0f, u = 1 - t;
+        path_add(p, u*u*u*x0 + 3*u*u*t*x1 + 3*u*t*t*x2 + t*t*t*x3,
+                    u*u*u*y0 + 3*u*u*t*y1 + 3*u*t*t*y2 + t*t*t*y3);
     }
 }
 
-/* Draw all active vehicles as colored squares */
-static void gui_draw_vehicles(SDL_Renderer *ren, TTF_Font *font)
+static void path_at(const Path *p, float dist, float *x, float *y)
 {
-    pthread_mutex_lock(&g_gui_lock);
+    if (dist <= 0 || p->n < 2) { *x = p->x[0]; *y = p->y[0]; return; }
+    for (int i = 1; i < p->n; i++)
+        if (dist <= p->len[i]) {
+            float span = p->len[i] - p->len[i - 1];
+            float t = span > 0 ? (dist - p->len[i - 1]) / span : 0;
+            *x = p->x[i - 1] + (p->x[i] - p->x[i - 1]) * t;
+            *y = p->y[i - 1] + (p->y[i] - p->y[i - 1]) * t;
+            return;
+        }
+    *x = p->x[p->n - 1];
+    *y = p->y[p->n - 1];
+}
+
+static void path_pose(const Path *p, float f, float *x, float *y, float *ang)
+{
+    float total = p->n ? p->len[p->n - 1] : 0, d = f * total, x0, y0, x1, y1;
+    path_at(p, d, x, y);
+    path_at(p, d - 5, &x0, &y0);
+    path_at(p, d + 5, &x1, &y1);
+    if (hypotf(x1 - x0, y1 - y0) > 0.5f)
+        *ang = atan2f(y1 - y0, x1 - x0) * 57.29578f;
+}
+
+/* Lane position at distance d from the centre. off = 0 own lane, 1 overtaking
+ * lane. Heading is returned in degrees. */
+static void lane_pos(const Vehicle *v, int isect, float d, float off,
+                     float *x, float *y, float *ang)
+{
+    float s = v->origin == 0 ? 1.0f : -1.0f, lx, ly, a;
+    if (v->destination == DIR_STRAIGHT) { lx = -d; ly = 13 + 26 * off;  a = 0;   }
+    else if (v->destination == DIR_LEFT) { lx = 13 + 26 * off; ly = d;  a = -90; }
+    else                                { lx = -39 + 26 * off; ly = -d; a = 90;  }
+    *x = ISECT_X[isect] + s * lx;
+    *y = ROAD_Y + s * ly;
+    if (ang) *ang = a + (s < 0 ? 180 : 0);
+}
+
+static float lane_dist(const Vehicle *v, int isect, float x, float y)
+{
+    float s  = v->origin == 0 ? 1.0f : -1.0f;
+    float lx = (x - ISECT_X[isect]) * s, ly = (y - ROAD_Y) * s;
+    return v->destination == DIR_STRAIGHT ? -lx : v->destination == DIR_LEFT ? ly : -ly;
+}
+
+/* Path of one crossing, from the queue to just past the intersection */
+static void crossing_path(const Vehicle *v, Anim *a)
+{
+    Path *p = &a->path;
+    float s = v->origin == 0 ? 1.0f : -1.0f, cx = ISECT_X[a->isect], x, y, x1, y1, x2, y2;
+    float off = 0, d = a->d;
+    p->n = 0;
+    lane_pos(v, a->isect, d, 0, &x, &y, NULL);
+    path_add(p, x, y);
+
+    if (a->overtaking && d > 135) {      /* swing out past the queue */
+        off = 1;
+        lane_pos(v, a->isect, d - 22, 0, &x, &y, NULL);
+        lane_pos(v, a->isect, d - 22, 1, &x1, &y1, NULL);
+        lane_pos(v, a->isect, d - 45, 1, &x2, &y2, NULL);
+        path_bezier(p, x, y, x1, y1, x2, y2);
+    }
+    if (v->destination == DIR_STRAIGHT) {
+        lane_pos(v, a->isect, 60, off, &x, &y, NULL);
+        path_add(p, x, y);
+        lane_pos(v, a->isect, 0, off, &x, &y, NULL);
+        lane_pos(v, a->isect, 0, 0, &x1, &y1, NULL);
+        lane_pos(v, a->isect, -60, 0, &x2, &y2, NULL);
+        path_bezier(p, x, y, x1, y1, x2, y2);
+        lane_pos(v, a->isect, -EXIT_D, 0, &x, &y, NULL);
+        path_add(p, x, y);
+        return;
+    }
+    /* Turns: both leave the way local traffic goes home, on separate lanes */
+    float start = v->destination == DIR_LEFT ? 44 : 72;
+    float out_y = v->destination == DIR_LEFT ? -13 : -39;
+    lane_pos(v, a->isect, start, off, &x, &y, NULL);
+    path_add(p, x, y);
+    x2 = cx - s * (v->destination == DIR_LEFT ? 44 : 72);
+    y2 = ROAD_Y + s * out_y;
+    path_bezier(p, x, y + (y2 - y) * 0.6f, x2 + (x - x2) * 0.4f, y2, x2, y2);
+    path_add(p, cx - s * EXIT_D, y2);
+}
+
+static float ease(float t) { return t * t * (3 - 2 * t); }
+
+/* Path between a parking bay and the lot driveway */
+static void bay_path(Path *p, int isect, int bay, int leaving)
+{
+    float bx, by, ex = isect == 0 ? -30 : WIN_W + 30, ay = LOT_Y + 95;
+    bay_pos(isect, bay, &bx, &by);
+    float near = bx + (isect == 0 ? -26 : 26);
+    p->n = 0;
+    if (!leaving) {
+        path_add(p, ex, ay);
+        path_add(p, near, ay);
+        path_bezier(p, bx, ay, bx, ay, bx, by);
+    } else {
+        path_add(p, bx, by);
+        path_bezier(p, bx, ay, bx, ay, near, ay);
+        path_add(p, ex, ay);
+    }
+}
+
+/* React to a vehicle entering a new phase */
+static void anim_phase(Anim *an, int i, const VehState *st, Uint32 now, int *order)
+{
+    Anim          *a   = &an[i];
+    const Vehicle *v   = &g_vehicles[i];
+    VehPhase       old = a->phase;
+    int            old_isect = a->isect;
+
+    a->phase = st->phase;
+    a->isect = st->isect;
+    a->seq   = st->seq;
+    a->t0    = now;
+
+    switch (st->phase) {
+    case VP_PARK: {
+        int used[PARKING_SPOTS] = { 0 };
+        for (int k = 0; k < NUM_VEHICLES; k++)
+            if (k != i && an[k].phase == VP_PARK && an[k].isect == st->isect)
+                used[an[k].bay] = 1;
+        /* spread across the lot, then take the first free bay */
+        a->bay = (i * 3) % PARKING_SPOTS;
+        for (int n = 0; n < PARKING_SPOTS && used[a->bay]; n++)
+            a->bay = (a->bay + 1) % PARKING_SPOTS;
+        bay_path(&a->path, a->isect, a->bay, 0);
+        a->dur     = (Uint32)scaled(180);
+        a->visible = 1;
+        a->alpha   = 1;
+        break;
+    }
+    case VP_WAIT:
+        a->order = (*order)++;
+        if (old == VP_PARK) {            /* drive out of the lot */
+            bay_path(&a->gpath, old_isect, a->bay, 1);
+            a->ghost = 1;
+            a->g0    = now;
+        }
+        if (old == VP_CROSS) {           /* carry on to the other intersection */
+            a->d = lane_dist(v, a->isect, a->x, a->y);
+        } else if (old == VP_WAIT) {     /* gave up: rejoin beyond the intersection */
+            a->d     = ISECT_X[1] - ISECT_X[0] - EXIT_D;
+            a->alpha = 0;
+        } else {                         /* drive in from the edge of the map */
+            a->d     = v->destination == DIR_STRAIGHT ? 340 : 290;
+            a->alpha = 1;
+        }
+        a->visible = 1;
+        break;
+    case VP_CROSS:
+        a->overtaking = 0;
+        for (int k = 0; k < NUM_VEHICLES; k++)
+            if (k != i && an[k].phase == VP_WAIT && an[k].isect == a->isect &&
+                g_vehicles[k].destination == v->destination &&
+                g_vehicles[k].origin == v->origin && an[k].d < a->d)
+                a->overtaking = 1;
+        crossing_path(v, a);
+        a->dur   = st->dur_ms > 0 ? (Uint32)st->dur_ms : 1;
+        a->alpha = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+static void anim_update(Anim *an, const VehState *st, Uint32 now, float dt, int *order)
+{
+    float pace = (float)(5.0 / g_slowdown);   /* follow --speed */
+    int   by_order[NUM_VEHICLES];
 
     for (int i = 0; i < NUM_VEHICLES; i++) {
-        int isect = g_gui.at_isect[i];
-        if (isect < 0) continue;  /* vehicle not yet active or already done */
-
-        int cx   = (isect == 0) ? 230 : 670;  /* intersection centre x */
-        int cy   = 270;
-        int slot = i % 8;  /* spread up to 8 vehicles without overlap */
-
-        SDL_Color col = gui_vehicle_color(g_vehicles[i].type);
-        SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, 255);
-
-        SDL_Rect box;
-        if (g_gui.crossing[i]) {
-            /* On the intersection — spread in a small grid */
-            box = (SDL_Rect){ cx - 18 + (slot % 3) * 14,
-                              cy - 18 + (slot / 3) * 14, 12, 12 };
-        } else if (g_gui.parked[i]) {
-            /* In the parking lot — show below intersection */
-            box = (SDL_Rect){ cx - 45 + slot * 11, cy + 110, 9, 9 };
-        } else {
-            /* Waiting in approach queue — line up on left arm */
-            box = (SDL_Rect){ cx - 110, cy - 8 + slot * 14, 12, 12 };
-        }
-        SDL_RenderFillRect(ren, &box);
-
-        /* First letter of vehicle type as label */
-        char label[2] = { type_str(g_vehicles[i].type)[0], '\0' };
-        SDL_Color black = { 0, 0, 0, 255 };
-        gui_label(ren, font, label, box.x + 1, box.y, black);
+        if (an[i].seq != st[i].seq) anim_phase(an, i, &st[i], now, order);
+        by_order[i] = i;
     }
 
-    pthread_mutex_unlock(&g_gui_lock);
+    for (int i = 0; i < NUM_VEHICLES; i++) {
+        Anim *a = &an[i];
+        const Vehicle *v = &g_vehicles[i];
+        if (!a->visible) continue;
+        float t = a->dur ? (now - a->t0) / (float)a->dur : 1;
+        if (t > 1) t = 1;
+        if (a->phase == VP_PARK) {
+            path_pose(&a->path, ease(t), &a->x, &a->y, &a->ang);
+        } else if (a->phase == VP_CROSS) {
+            path_pose(&a->path, 0.65f * t + 0.35f * t * t, &a->x, &a->y, &a->ang);
+            a->d = lane_dist(v, a->isect, a->x, a->y);
+        } else if (a->phase == VP_GONE) {
+            if (!st[i].crossed) {
+                a->alpha -= dt * 2 * pace;
+                if (a->alpha <= 0) a->visible = 0;
+            } else {
+                float s = (v->origin == 0 ? 1 : -1) * (v->destination == DIR_STRAIGHT ? 1 : -1);
+                a->x  += s * 260 * pace * dt;
+                a->ang = s > 0 ? 0 : 180;
+                if (a->x < -40 || a->x > WIN_W + 40) a->visible = 0;
+            }
+        }
+    }
+
+    /* Queues: front to back, so each vehicle can keep its distance */
+    for (int i = 1; i < NUM_VEHICLES; i++)
+        for (int k = i; k > 0 && an[by_order[k]].order < an[by_order[k - 1]].order; k--) {
+            int tmp = by_order[k]; by_order[k] = by_order[k - 1]; by_order[k - 1] = tmp;
+        }
+    for (int n = 0; n < NUM_VEHICLES; n++) {
+        int i = by_order[n];
+        Anim *a = &an[i];
+        const Vehicle *v = &g_vehicles[i];
+        if (a->phase != VP_WAIT) continue;
+        float target = SLOT0;
+        for (int m = 0; m < NUM_VEHICLES; m++) {
+            int k = by_order[m];
+            const Vehicle *o = &g_vehicles[k];
+            if (k == i || o->origin != v->origin || o->destination != v->destination ||
+                an[k].isect != a->isect) continue;
+            int ahead = (an[k].phase == VP_WAIT && m < n) ||
+                        (an[k].phase == VP_CROSS && !an[k].overtaking);
+            if (ahead && an[k].d + SLOT_GAP > target) target = an[k].d + SLOT_GAP;
+        }
+        if (a->d > target) {
+            float speed = fminf(300 * pace, (a->d - target) * 5 * pace + 8);
+            a->d = fmaxf(target, a->d - speed * dt);
+        }
+        a->alpha = fminf(1, a->alpha + dt * 3 * pace);
+        lane_pos(v, a->isect, a->d, 0, &a->x, &a->y, &a->ang);
+    }
 }
 
-/* Draw live metrics strip at the bottom of the window */
-static void gui_draw_metrics(SDL_Renderer *ren, TTF_Font *font,
-                              int win_w, int win_h)
+/* ── Scene ── */
+static void draw_vehicle(Gui *g, VehicleType t, float x, float y, float ang, float alpha, Uint32 now)
 {
-    (void)win_w;
-    SDL_Color cyan  = { 100, 220, 255, 255 };
-    SDL_Color white = { 230, 230, 230, 255 };
-
-    gui_label(ren, font, "LIVE METRICS", 20, win_h - 90, cyan);
-
-    for (int i = 0; i < NUM_ISECT; i++) {
-        long g = (long)atomic_load(&g_isect[i].metrics.total_granted);
-        long d = (long)atomic_load(&g_isect[i].metrics.total_denied);
-        long e = (long)atomic_load(&g_isect[i].metrics.emerg_events);
-        char buf[80];
-        snprintf(buf, sizeof(buf),
-                 "%s  Granted:%-4ld  Denied:%-4ld  Emerg:%-3ld",
-                 iname(i), g, d, e);
-        gui_label(ren, font, buf, 20, win_h - 68 + i * 22, white);
+    float w = VEH_LEN[t] + 4, h = VEH_WID[t] + 4;
+    sprite(g, g->shadow, x + 2, y + 3, w + 2, h + 2, ang, (SDL_Color){ 0, 0, 0, 255 }, 0.38f * alpha);
+    sprite(g, g->veh[t], x, y, w, h, ang, K_WHITE, alpha);
+    if (t == AMBULANCE || t == FIRETRUCK) {
+        int   on = (now / 140) % 2;
+        float r  = ang / 57.29578f, fx = x + cosf(r) * 8, fy = y + sinf(r) * 8;
+        float ox = -sinf(r) * 5, oy = cosf(r) * 5;
+        SDL_Color red = { 255, 50, 50, 255 }, blue = { 70, 130, 255, 255 };
+        sprite(g, g->glow, fx + (on ? ox : -ox), fy + (on ? oy : -oy), 44, 44, 0, on ? red : blue, 0.75f * alpha);
+        sprite(g, g->dot, fx + ox, fy + oy, 6, 6, 0, red,  (on ? 1 : 0.45f) * alpha);
+        sprite(g, g->dot, fx - ox, fy - oy, 6, 6, 0, blue, (on ? 0.45f : 1) * alpha);
     }
+}
+
+static void draw_signal(Gui *g, float x, float y, int green)
+{
+    SDL_Color c = green ? K_GREEN : K_RED, off = { 60, 64, 74, 255 };
+    SDL_Color box = { 14, 17, 24, 255 };
+    sprite(g, g->dot, x, y - 7, 15, 15, 0, box, 1);
+    sprite(g, g->dot, x, y + 7, 15, 15, 0, box, 1);
+    fill(g, x - 7, y - 7, 14, 14, box);
+    sprite(g, g->glow, x, y + (green ? 6 : -6), 38, 38, 0, c, 0.7f);
+    sprite(g, g->dot, x, y - 6, 9, 9, 0, green ? off : K_RED, 1);
+    sprite(g, g->dot, x, y + 6, 9, 9, 0, green ? K_GREEN : off, 1);
+}
+
+static void draw_map(Gui *g, const Anim *an, const VehState *st, Uint32 now)
+{
+    SDL_RenderCopy(g->ren, g->map, NULL, NULL);
+
+    for (int k = 0; k < NUM_ISECT; k++) {
+        float cx = ISECT_X[k];
+        if (atomic_load(&g_isect[k].emergency) > 0) {
+            float p = 0.5f + 0.5f * sinf(now / 160.0f);
+            sprite(g, g->glow, cx, ROAD_Y, 330, 330, 0, (SDL_Color){ 255, 40, 40, 255 }, 0.35f + 0.35f * p);
+        }
+        pthread_mutex_lock(&g_parking[k].lock);
+        int parked = g_parking[k].parked_count;
+        pthread_mutex_unlock(&g_parking[k].lock);
+        char b[32];
+        snprintf(b, sizeof(b), "P   %d / %d", parked, PARKING_SPOTS);
+        float px = lot_x(k) + LOT_W / 2.0f;
+        text(g, g->bold, b, px, LOT_Y + 87, (SDL_Color){ 255, 255, 255, 90 }, 1);
+    }
+
+    /* Vehicles leaving a lot */
+    for (int i = 0; i < NUM_VEHICLES; i++) {
+        Anim *a = (Anim *)&an[i];
+        if (!a->ghost) continue;
+        float t = (now - a->g0) / (float)scaled(220), x, y;
+        if (t >= 1) { a->ghost = 0; continue; }
+        path_pose(&a->gpath, t * t, &x, &y, &a->gang);
+        draw_vehicle(g, g_vehicles[i].type, x, y, a->gang, 1, now);
+    }
+    for (int i = 0; i < NUM_VEHICLES; i++)
+        if (an[i].visible)
+            draw_vehicle(g, g_vehicles[i].type, an[i].x, an[i].y, an[i].ang, an[i].alpha, now);
+
+    /* Number tags, coloured by current priority */
+    for (int i = 0; i < NUM_VEHICLES; i++) {
+        const Anim *a = &an[i];
+        if (!a->visible) continue;
+        char b[8];
+        snprintf(b, sizeof(b), "%d", i + 1);
+        float ty = a->phase == VP_PARK ? a->y - 8 : a->y - 27;
+        if (a->phase != VP_PARK && fabsf(sinf(a->ang / 57.29578f)) > 0.7f) {
+            /* on a side road: tag beside the vehicle */
+            pill(g, a->x - 34, a->y - 8, 20, 16, prio_color(st[i].prio), a->alpha);
+            text(g, g->small, b, a->x - 24, a->y - 7, K_WHITE, 1);
+        } else {
+            pill(g, a->x - 10, ty, 20, 16, prio_color(st[i].prio), a->alpha);
+            text(g, g->small, b, a->x, ty + 1, K_WHITE, 1);
+        }
+    }
+
+    /* Signals: green while the controller has that approach crossing */
+    for (int k = 0; k < NUM_ISECT; k++) {
+        int go[2][3] = { { 0 } };
+        for (int i = 0; i < NUM_VEHICLES; i++)
+            if (an[i].phase == VP_CROSS && an[i].isect == k)
+                go[g_vehicles[i].origin][g_vehicles[i].destination] = 1;
+        float cx = ISECT_X[k];
+        for (int o = 0; o < 2; o++) {
+            float s = o == 0 ? 1.0f : -1.0f;
+            draw_signal(g, cx - s * 92, ROAD_Y + s * 72, go[o][DIR_STRAIGHT]);
+            if (o == k) {
+                draw_signal(g, cx + s * 72, ROAD_Y + s * 96, go[o][DIR_LEFT]);
+                draw_signal(g, cx - s * 72, ROAD_Y - s * 96, go[o][DIR_RIGHT]);
+            }
+        }
+        /* Sector sign */
+        float sx = k == 0 ? cx - 140 : cx + 80;
+        pill(g, sx, ROAD_Y - 176, 60, 28, (SDL_Color){ 22, 110, 72, 255 }, 1);
+        text(g, g->bold, iname(k), sx + 30, ROAD_Y - 172, K_WHITE, 1);
+    }
+}
+
+static void stat(Gui *g, float x, float y, const char *label, long val, SDL_Color k)
+{
+    char b[24];
+    snprintf(b, sizeof(b), "%ld", val);
+    text(g, g->big, b, x, y, k, 0);
+    text(g, g->small, label, x, y + 30, K_MUTED, 0);
+}
+
+static void draw_hud(Gui *g, const Anim *an, const VehState *st, const Event *ev, int nev,
+                     Uint32 elapsed, Uint32 now)
+{
+    char b[96];
+    SDL_RenderCopy(g->ren, g->hud, NULL, NULL);
+
+    /* Header */
+    text(g, g->bold, "Dual Intersection Traffic Simulator", 18, 8, K_TEXT, 0);
+    text(g, g->small, "Operating Systems project  ·  processes, threads, pipes, semaphores",
+         18, 32, K_MUTED, 0);
+
+    int done = 0, emerg = atomic_load(&g_isect[0].emergency);
+    for (int i = 0; i < NUM_VEHICLES; i++) done += st[i].phase == VP_GONE;
+
+    const char *status = emerg > 0 ? "EMERGENCY: normal traffic held"
+                       : g_sim_done ? "Finished" : "Traffic flowing";
+    SDL_Color sk = emerg > 0 ? (SDL_Color){ 200, 36, 36, 255 } : (SDL_Color){ 28, 104, 66, 255 };
+    float w = text_width(g->body, status) + 32;
+    pill(g, WIN_W / 2.0f - w / 2, 14, w, 28, sk,
+         emerg > 0 ? 0.75f + 0.25f * sinf(now / 160.0f) : 1);
+    text(g, g->body, status, WIN_W / 2.0f, 19, K_WHITE, 1);
+
+    snprintf(b, sizeof(b), "%d of %d vehicles done", done, NUM_VEHICLES);
+    text(g, g->body, b, 1080, 10, K_TEXT, 0);
+    pill(g, 1080, 34, 184, 8, K_SLATE, 1);
+    if (done) pill(g, 1080, 34, 184.0f * done / NUM_VEHICLES, 8, K_GREEN, 1);
+    snprintf(b, sizeof(b), "%02u:%02u", elapsed / 60000, elapsed / 1000 % 60);
+    text(g, g->big, b, 1056, 11, K_TEXT, 2);
+
+    /* Intersection cards */
+    for (int k = 0; k < NUM_ISECT; k++) {
+        float x = 16 + k * 296 + 18, y = MAP_BOT + 24;
+        int queued = 0;
+        for (int i = 0; i < NUM_VEHICLES; i++)
+            queued += an[i].phase == VP_WAIT && an[i].isect == k;
+        snprintf(b, sizeof(b), "Intersection %s", iname(k));
+        text(g, g->bold, b, x, y, K_TEXT, 0);
+        stat(g, x,       y + 32, "Granted", atomic_load(&g_isect[k].metrics.total_granted), K_GREEN);
+        stat(g, x + 88,  y + 32, "Denied",  atomic_load(&g_isect[k].metrics.total_denied),  K_RED);
+        stat(g, x + 176, y + 32, "Queued",  queued, K_AMBER);
+        pthread_mutex_lock(&g_parking[k].lock);
+        int parked = g_parking[k].parked_count;
+        pthread_mutex_unlock(&g_parking[k].lock);
+        text(g, g->small, "Parking", x, y + 102, K_MUTED, 0);
+        snprintf(b, sizeof(b), "%d of %d", parked, PARKING_SPOTS);
+        text(g, g->small, b, x + 244, y + 102, K_TEXT, 2);
+        for (int s = 0; s < PARKING_SPOTS; s++)
+            pill(g, x + s * 24.7f, y + 124, 21, 7, s < parked ? K_BLUE : K_SLATE, 1);
+    }
+
+    /* Event feed */
+    const SDL_Color ek[] = { K_MUTED, K_GREEN, K_AMBER, K_RED, K_BLUE };
+    text(g, g->bold, "Live events", 626, MAP_BOT + 24, K_TEXT, 0);
+    for (int i = 0; i < nev; i++) {
+        float y = MAP_BOT + 52 + i * 19;
+        SDL_Color k = K_TEXT;
+        k.a = (Uint8)(255 - i * 26);
+        sprite(g, g->dot, 631, y + 8, 7, 7, 0, ek[ev[i].kind], 1);
+        text(g, g->small, ev[i].text, 644, y, k, 0);
+    }
+
+    /* Legend */
+    text(g, g->bold, "Vehicles", 982, MAP_BOT + 24, K_TEXT, 0);
+    for (int t = 0; t < NUM_TYPES; t++) {
+        float x = 982 + (t % 2) * 140, y = MAP_BOT + 62 + (t / 2) * 28;
+        sprite(g, g->veh[t], x + 22, y, (VEH_LEN[t] + 4) * 0.84f, (VEH_WID[t] + 4) * 0.84f, 0, K_WHITE, 1);
+        text(g, g->small, type_name((VehicleType)t), x + 50, y - 8, K_TEXT, 0);
+    }
+    const char *pn[] = { "High", "Medium", "Low" };
+    text(g, g->small, "Priority", 982, MAP_BOT + 146, K_MUTED, 0);
+    float px = 1040;
+    for (int p = 0; p < 3; p++) {
+        float pw = text_width(g->small, pn[p]) + 18;
+        pill(g, px, MAP_BOT + 144, pw, 18, prio_color((Priority)p), 1);
+        text(g, g->small, pn[p], px + pw / 2, MAP_BOT + 146, K_WHITE, 1);
+        px += pw + 8;
+    }
+}
+
+static void draw_results(Gui *g, float fade)
+{
+    Summary s = summarise();
+    char b[64];
+    fill(g, 0, MAP_TOP, WIN_W, MAP_BOT - MAP_TOP, (SDL_Color){ 8, 11, 18, (Uint8)(170 * fade) });
+    if (fade < 1) return;
+
+    float x = WIN_W / 2.0f - 250, y = 186;
+    SDL_FRect d = { x, y, 500, 300 };
+    SDL_RenderCopyF(g->ren, g->card, NULL, &d);
+    text(g, g->big, "Simulation complete", WIN_W / 2.0f, y + 24, K_TEXT, 1);
+    snprintf(b, sizeof(b), "All %d vehicles have been handled", NUM_VEHICLES);
+    text(g, g->body, b, WIN_W / 2.0f, y + 60, K_MUTED, 1);
+
+    struct { const char *l; long v; const char *u; SDL_Color k; } m[] = {
+        { "Average wait",        s.avg_wait, " ms", K_BLUE  },
+        { "Longest wait",        s.max_wait, " ms", K_BLUE  },
+        { "Crossing denials",    s.denials,  "",    K_RED   },
+        { "Priority boosts",     s.boosted,  "",    K_AMBER },
+        { "Emergency signal",    s.avg_emerg," ms", K_GREEN },
+        { "Crossings abandoned", s.gave_up,  "",    K_AMBER },
+    };
+    for (int i = 0; i < 6; i++) {
+        float cx = x + 92 + (i % 3) * 158, cy = y + 100 + (i / 3) * 76;
+        if (i == 4 && m[i].v == 0) snprintf(b, sizeof(b), "< 1 ms");
+        else                       snprintf(b, sizeof(b), "%ld%s", m[i].v, m[i].u);
+        text(g, g->big, b, cx, cy, m[i].k, 1);
+        text(g, g->small, m[i].l, cx, cy + 32, K_MUTED, 1);
+    }
+    text(g, g->small, "Press Esc or close the window to exit", WIN_W / 2.0f, y + 266, K_MUTED, 1);
+}
+
+/* First font that exists, so other Linux distributions work too */
+static TTF_Font *open_font(int bold, int size)
+{
+    static const char *files[][2] = {
+        { "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" },
+        { "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+          "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf" },
+        { "/usr/share/fonts/TTF/DejaVuSans.ttf",
+          "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" },
+        { "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+          "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" },
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        TTF_Font *f = TTF_OpenFont(files[i][bold], size);
+        if (!f && bold) f = TTF_OpenFont(files[i][0], size);
+        if (f) return f;
+    }
+    return NULL;
+}
+
+static void make_textures(Gui *g)
+{
+    Canvas c = cv_new(32, 32, 1);
+    cv_circle(&c, 16, 16, 15, K_WHITE);
+    g->dot = cv_texture(g->ren, &c);
+
+    c = cv_new(64, 64, 1);
+    cv_circle(&c, 32, 32, 32, K_WHITE);
+    g->pill = cv_texture(g->ren, &c);
+
+    c = cv_new(50, 24, 1);
+    cv_rect(&c, 1, 1, 48, 22, 6, K_WHITE);
+    g->shadow = cv_texture(g->ren, &c);
+
+    c = cv_new(500, 300, 1);
+    cv_rect(&c, 0, 0, 500, 300, 16, (SDL_Color){ 62, 74, 98, 255 });
+    cv_rect(&c, 1.5f, 1.5f, 497, 297, 15, (SDL_Color){ 26, 32, 44, 255 });
+    g->card = cv_texture(g->ren, &c);
+
+    c = cv_new(128, 128, 1);
+    if (c.px)
+        for (int y = 0; y < 128; y++)
+            for (int x = 0; x < 128; x++) {
+                float d = hypotf(x - 63.5f, y - 63.5f) / 64;
+                if (d < 1) cv_blend(&c, x, y, K_WHITE, (1 - d) * (1 - d));
+            }
+    g->glow = cv_texture(g->ren, &c);
+
+    g->map = make_map(g->ren);
+    g->hud = make_hud(g->ren);
+    for (int t = 0; t < NUM_TYPES; t++) g->veh[t] = make_vehicle(g->ren, (VehicleType)t);
 }
 
 static void *gui_thread(void *arg)
 {
     (void)arg;
-
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-        fprintf(stderr, "[GUI] SDL_Init failed: %s\n", SDL_GetError());
+        fprintf(stderr, "[GUI] No window: %s\n", SDL_GetError());
         return NULL;
     }
     if (TTF_Init() < 0) {
@@ -1280,76 +2138,111 @@ static void *gui_thread(void *arg)
         SDL_Quit();
         return NULL;
     }
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
 
-    int win_w = 900, win_h = 500;
-    SDL_Window *win = SDL_CreateWindow(
-        "Dual Intersection Simulator — F10 & F11",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        win_w, win_h, SDL_WINDOW_SHOWN);
-    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
-
-    /* DejaVu Sans is always present on Ubuntu */
-    TTF_Font *font = TTF_OpenFont(
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 11);
-    if (!font)
-        fprintf(stderr, "[GUI] Font load failed: %s\n", TTF_GetError());
-
-    /* Initialise GUI state — all vehicles inactive */
-    pthread_mutex_lock(&g_gui_lock);
-    for (int i = 0; i < NUM_VEHICLES; i++) {
-        g_gui.at_isect[i] = -1;
-        g_gui.crossing[i] =  0;
-        g_gui.parked[i]   =  0;
+    Gui g;
+    memset(&g, 0, sizeof(g));
+    SDL_Window *win = SDL_CreateWindow("Dual Intersection Traffic Simulator — F10 & F11",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIN_W, WIN_H,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+    if (win) g.ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    if (win && !g.ren) g.ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!g.ren) {
+        fprintf(stderr, "[GUI] No window: %s\n", SDL_GetError());
+        if (win) SDL_DestroyWindow(win);
+        TTF_Quit();
+        SDL_Quit();
+        return NULL;
     }
-    pthread_mutex_unlock(&g_gui_lock);
+    SDL_RenderSetLogicalSize(g.ren, WIN_W, WIN_H);   /* scales when resized */
+    SDL_SetRenderDrawBlendMode(g.ren, SDL_BLENDMODE_BLEND);
 
-    while (!g_sim_done && g_running) {
-        /* Handle window-close button */
+    g.small = open_font(0, 12);
+    g.body  = open_font(0, 14);
+    g.bold  = open_font(1, 16);
+    g.big   = open_font(1, 24);
+    if (!g.small) fprintf(stderr, "[GUI] No font found; install fonts-dejavu-core\n");
+    make_textures(&g);
+
+    static Anim an[NUM_VEHICLES];
+    VehState st[NUM_VEHICLES];
+    Event    ev[EV_MAX];
+    int      nev, order = 0;
+    Uint32   start = SDL_GetTicks(), last = start, end = 0;
+
+    /* A test run without a real screen must not wait for a key press */
+    const char *drv = SDL_GetCurrentVideoDriver();
+    int hold = !(drv && (!strcmp(drv, "dummy") || !strcmp(drv, "offscreen")));
+
+    while (g_running) {
         SDL_Event e;
         while (SDL_PollEvent(&e))
-            if (e.type == SDL_QUIT) { g_running = 0; g_sim_done = 1; }
+            if (e.type == SDL_QUIT ||
+                (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE)) g_running = 0;
 
-        /* Dark background */
-        SDL_SetRenderDrawColor(ren, 18, 18, 28, 255);
-        SDL_RenderClear(ren);
+        Uint32 now = SDL_GetTicks();
+        float  dt  = (now - last) / 1000.0f;
+        last = now;
+        if (dt > 0.1f) dt = 0.1f;
+        if (g_sim_done && !end) end = now;
+        if (end && !hold) break;
 
-        /* Two intersections */
-        gui_draw_intersection(ren, font, 230, 270, 0);  /* F10 */
-        gui_draw_intersection(ren, font, 670, 270, 1);  /* F11 */
+        pthread_mutex_lock(&g_gui_lock);
+        memcpy(st, g_gui, sizeof(st));
+        memcpy(ev, g_events, sizeof(ev));
+        nev = g_event_count;
+        pthread_mutex_unlock(&g_gui_lock);
 
-        /* Vehicles */
-        gui_draw_vehicles(ren, font);
-
-        /* Title */
-        SDL_Color title = { 255, 220, 80, 255 };
-        gui_label(ren, font,
-                  "OS PROJECT  —  DUAL INTERSECTION SIM",
-                  win_w / 2 - 130, 12, title);
-
-        /* Live metrics strip */
-        gui_draw_metrics(ren, font, win_w, win_h);
-
-        /* Divider line above metrics */
-        SDL_SetRenderDrawColor(ren, 60, 60, 80, 255);
-        SDL_RenderDrawLine(ren, 0, win_h - 100, win_w, win_h - 100);
-
-        SDL_RenderPresent(ren);
-        SDL_Delay(50);  /* ~20 FPS */
+        anim_update(an, st, now, dt, &order);
+        SDL_SetRenderDrawColor(g.ren, 17, 21, 30, 255);
+        SDL_RenderClear(g.ren);
+        draw_map(&g, an, st, now);
+        draw_hud(&g, an, st, ev, nev, (end ? end : now) - start, now);
+        if (end && now - end > 1500)      /* let the last vehicle drive off */
+            draw_results(&g, fminf(1, (now - end - 1500) / 400.0f));
+        SDL_RenderPresent(g.ren);
+        SDL_Delay(16);
     }
 
-    if (font) TTF_CloseFont(font);
-    SDL_DestroyRenderer(ren);
+    TTF_Font *fonts[] = { g.small, g.body, g.bold, g.big };
+    for (int i = 0; i < 4; i++) if (fonts[i]) TTF_CloseFont(fonts[i]);
+    SDL_DestroyRenderer(g.ren);           /* frees its textures too */
     SDL_DestroyWindow(win);
     TTF_Quit();
     SDL_Quit();
     return NULL;
 }
 
-
 /*  SECTION 19 — MAIN*/
-int main(void)
+static int parse_args(int argc, char **argv)
 {
-    srand((unsigned)time(NULL));
+    double speed = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-gui")) {
+            g_use_gui = 0;
+        } else if (!strcmp(argv[i], "--speed") && i + 1 < argc) {
+            speed = atof(argv[++i]);
+            if (speed < 0.05 || speed > 2.0) {
+                fprintf(stderr, "--speed must be between 0.05 and 2\n");
+                return 0;
+            }
+        } else {
+            fprintf(stderr, "Usage: %s [--speed X] [--no-gui]\n"
+                "  --speed X   1 = full speed, 0.2 = five times slower (default)\n"
+                "  --no-gui    terminal output only, full speed unless --speed is given\n",
+                argv[0]);
+            return 0;
+        }
+    }
+    if (speed == 0) speed = g_use_gui ? DEFAULT_SPEED : 1.0;
+    g_slowdown = 1.0 / speed;
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (!parse_args(argc, argv)) return 2;
+    srand((unsigned)time(NULL) ^ ((unsigned)getpid() << 16));
     print_banner();
 
     /* Install SIGINT handler */
@@ -1358,6 +2251,7 @@ int main(void)
     sa.sa_handler = parent_sigint;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 
     /* Initialise intersection structures */
     for (int i = 0; i < NUM_ISECT; i++) {
@@ -1376,10 +2270,6 @@ int main(void)
     /* Initialise parking lots */
     parking_init(&g_parking[0], "F10");
     parking_init(&g_parking[1], "F11");
-
-    /* Start GUI thread — after parking init, before fork() */
-    pthread_t gui_tid;
-    pthread_create(&gui_tid, NULL, gui_thread, NULL);
 
     /* Create vehicle↔controller pipes and inter-controller pipes */
     int req[2][2], gnt[2][2];
@@ -1420,10 +2310,14 @@ int main(void)
     close(g_ic_ab[0]); close(g_ic_ab[1]);
     close(g_ic_ba[0]); close(g_ic_ba[1]);
 
-    msleep(150);  /* give controllers time to start */
+    real_sleep(150);  /* give controllers time to start */
 
     /* Initialise and display the vehicle roster */
     init_vehicles();
+
+    /* Start the GUI after fork() so controllers do not inherit the window */
+    pthread_t gui_tid;
+    int gui_started = g_use_gui && pthread_create(&gui_tid, NULL, gui_thread, NULL) == 0;
     printf(C_BOLD COL_HDR "\n[SIM] %d vehicles ready:\n" C_RESET, NUM_VEHICLES);
     print_vehicles();
 
@@ -1458,11 +2352,10 @@ int main(void)
     /* [D] Print final metrics before tearing down IPC */
     print_metrics();
 
-    /* Signal GUI to exit, wait for it, then clean up IPC */
+    /* The window shows the results until the user closes it */
     g_sim_done = 1;
-    g_running  = 0;
-    msleep(200);
-    pthread_join(gui_tid, NULL);
+    if (gui_started) pthread_join(gui_tid, NULL);
+    g_running = 0;
 
     cleanup();
 
